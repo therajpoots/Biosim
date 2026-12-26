@@ -55,7 +55,8 @@ References
 - Macfarlane, P.W. et al. (2010). Comprehensive Electrocardiology.
 - Dower, G.E., Machado, H.B. & Osborne, J.A. (1980). On Deriving the Electrocardiogram from
   Vectorcardiographic Leads. Clinical Cardiology, 3(2), 87-95.
-- Clifford, G.D. et al. (2006). Advanced Methods for ECG Analysis.
+- Clifford, G.D., Azuaje, F. & McSharry, P.E. (2006). Advanced Methods and Tools for ECG
+  Data Analysis. Artech House.
 - Pan, J. & Tompkins, W.J. (1985). A Real-Time QRS Detection Algorithm.
 """
 
@@ -646,6 +647,10 @@ def compute_qrs_morphology(
     """
     Extract basic QRS morphology statistics from a single ECG lead.
 
+    The QRS complex is the steep section around the R-peak: it ends where the slope stays
+    below 3% of its maximum (more in noisy signals) for over 12 ms. The visible duration in
+    one lead is somewhat shorter than the configured `qrs_width`.
+
     Parameters
     ----------
     ecg_lead : np.ndarray
@@ -659,38 +664,41 @@ def compute_qrs_morphology(
     -------
     Dict[str, float]
         Dictionary containing:
-        - 'mean_r_amplitude_mv'  : Mean R-wave amplitude
-        - 'std_r_amplitude_mv'   : Std of R-wave amplitudes
+        - 'mean_r_amplitude_mv'  : Mean amplitude at the R-peaks (negative in leads such as V1)
+        - 'std_r_amplitude_mv'   : Std of these amplitudes
         - 'mean_qrs_duration_ms' : Mean QRS complex duration (ms)
     """
     if len(r_peaks) == 0:
         return {"mean_r_amplitude_mv": 0.0, "std_r_amplitude_mv": 0.0,
                 "mean_qrs_duration_ms": 0.0}
 
-    r_amplitudes = []
-    qrs_durations = []
-    qrs_half = int(0.06 * fs)  # ±60 ms window around R-peak
+    # Slope of the signal, smoothed over 6 ms
+    kernel = max(1, int(round(0.006 * fs)))
+    slope = np.abs(np.gradient(np.convolve(ecg_lead, np.ones(kernel) / kernel, mode="same")))
+    noise_floor = 3.0 * np.median(slope)
+    half_window = int(0.15 * fs)
+    longest_break = max(1, int(round(0.012 * fs)))
 
-    for rp in r_peaks:
-        start = max(0, rp - qrs_half)
-        end = min(len(ecg_lead), rp + qrs_half)
-        segment = ecg_lead[start:end]
-
-        if len(segment) == 0:
+    durations = []
+    for peak in r_peaks:
+        window = slope[max(0, peak - half_window):peak + half_window + 1]
+        steepest = np.max(window)
+        if steepest <= 0.0:
             continue
+        threshold = min(max(0.03 * steepest, noise_floor), 0.15 * steepest)
+        steep = np.flatnonzero(window > threshold)
+        # Of the sections between longer breaks, take the one with the steepest sample
+        breaks = np.flatnonzero(np.diff(steep) > longest_break)
+        starts = np.concatenate(([steep[0]], steep[breaks + 1]))
+        stops = np.concatenate((steep[breaks], [steep[-1]]))
+        section = np.searchsorted(starts, np.argmax(window), side="right") - 1
+        durations.append((stops[section] - starts[section]) * 1000.0 / fs)
 
-        r_amplitudes.append(float(ecg_lead[rp]))
-        # QRS duration: width at 50% of R-peak amplitude
-        half_amp = 0.5 * ecg_lead[rp]
-        above_half = np.where(segment > half_amp)[0]
-        if len(above_half) > 1:
-            qrs_dur_ms = (above_half[-1] - above_half[0]) * 1000.0 / fs
-            qrs_durations.append(qrs_dur_ms)
-
+    amplitudes = ecg_lead[np.asarray(r_peaks, dtype=int)]
     return {
-        "mean_r_amplitude_mv": float(np.mean(r_amplitudes)) if r_amplitudes else 0.0,
-        "std_r_amplitude_mv": float(np.std(r_amplitudes)) if r_amplitudes else 0.0,
-        "mean_qrs_duration_ms": float(np.mean(qrs_durations)) if qrs_durations else 0.0,
+        "mean_r_amplitude_mv": float(np.mean(amplitudes)),
+        "std_r_amplitude_mv": float(np.std(amplitudes)),
+        "mean_qrs_duration_ms": float(np.mean(durations)) if durations else 0.0,
     }
 
 
@@ -855,15 +863,20 @@ class BeatEventGenerator:
         elif self.rhythm == "tachycardia":
             self._mean_rr = min(self._mean_rr, 60.0 / 110.0)
 
-        # Rhythm-specific QRS parameters
+        # Rhythm-specific QRS parameters; a wider QRS of the configuration is kept
+        width = self.config.qrs_width
         changes: Dict[str, Any] = {}
         if self.rhythm == "rbbb":
-            changes = {"qrs_width": 0.13}  # >120 ms
+            changes = {"qrs_width": max(0.13, width)}  # >120 ms
         elif self.rhythm == "lbbb":
-            changes = {"qrs_width": 0.14}  # >120 ms
+            changes = {"qrs_width": max(0.14, width)}  # >120 ms
         elif self.rhythm == "wpw":
             # Short PR and widened QRS with a delta wave
-            changes = {"pr_interval": 0.09, "qrs_width": 0.11, "has_delta_wave": True}
+            changes = {
+                "pr_interval": min(0.09, self.config.pr_interval),
+                "qrs_width": max(0.11, width),
+                "has_delta_wave": True,
+            }
         elif self.rhythm == "long_qt":
             changes = {"qt_interval": self._rate_adapted_qt(0.55)}  # QTc >500 ms at 72 bpm
 
@@ -1249,7 +1262,6 @@ class ECGGenerator(BaseSignal):
         comp.amp_P = self.config.p_amplitude / 1.875
         comp.amp_R = self.config.qrs_amplitude
         comp.amp_T = self.config.t_amplitude / 1.167
-        comp.sigma_R = (self.config.qrs_width / 0.08) * 0.009
 
         return comp
 
@@ -1597,10 +1609,12 @@ class ECGGenerator(BaseSignal):
         fs = self.fs
 
         if rhythm == "afib":
-            # AFib fibrillatory baseline: continuous 4-8 Hz irregular oscillations
-            # Frequency-modulated sine wave with random amplitude fluctuations
-            f_wave_freqs = self.rng.uniform(4.5, 7.5, size=n_samples)
-            phase = 2.0 * np.pi * np.cumsum(f_wave_freqs) / fs
+            # AFib fibrillatory baseline: continuous 4-8 Hz irregular oscillations. Every
+            # record has a dominant frequency of its own, which wanders twice a second.
+            knots = np.arange(0.0, self.duration_s + 0.5, 0.5)
+            wander = self.rng.normal(0.0, 0.5, size=len(knots))
+            f_wave_freqs = np.clip(self.rng.uniform(5.0, 7.0) + wander, 4.0, 8.0)
+            phase = 2.0 * np.pi * np.cumsum(np.interp(t, knots, f_wave_freqs)) / fs
             amp_mod = 0.045 * (1.0 + 0.35 * np.sin(2.0 * np.pi * 0.22 * t))
             # Add slight noise to f-waves
             f_waves = amp_mod * np.sin(phase) + 0.012 * self.rng.normal(size=n_samples)
@@ -1611,8 +1625,8 @@ class ECGGenerator(BaseSignal):
         elif rhythm == "aflutter" and hasattr(beat_gen, "_flutter_rate_bpm"):
             # Atrial Flutter: regular sawtooth F-waves at flutter rate
             f_flutter_hz = beat_gen._flutter_rate_bpm / 60.0
-            # Sawtooth wave at atrial flutter rate
-            sawtooth = 0.06 * sp_signal.sawtooth(2.0 * np.pi * f_flutter_hz * t, width=0.5)
+            # Sawtooth wave at atrial flutter rate: slow descent and steep rise in lead II
+            sawtooth = 0.06 * sp_signal.sawtooth(2.0 * np.pi * f_flutter_hz * t, width=0.25)
             # Apply to atrial components (X, Y)
             vcg[0] += sawtooth * 0.8
             vcg[1] += sawtooth

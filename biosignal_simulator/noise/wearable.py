@@ -366,7 +366,7 @@ class PacketLossNoise(BaseNoiseModel):
         """
         return np.zeros(n_samples)
 
-    def apply(self, signal: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def apply(self, signal: np.ndarray, fs: Optional[float] = None) -> Tuple[np.ndarray, np.ndarray]:
         """
         Apply packet dropouts and packet recovery to an input digitized signal.
         
@@ -374,6 +374,8 @@ class PacketLossNoise(BaseNoiseModel):
         ----------
         signal : np.ndarray
             Continuous-value input signal array. Can be 1-D or 2-D.
+        fs : Optional[float]
+            Not used; accepted so that all noise models can be applied alike.
             
         Returns
         -------

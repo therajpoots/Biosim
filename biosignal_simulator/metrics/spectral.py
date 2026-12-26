@@ -28,7 +28,7 @@ Mathematical Formulations:
 from typing import Tuple
 import numpy as np
 from scipy import signal as sp_signal
-from biosignal_simulator.core.math_utils import bandpower
+from biosignal_simulator.core.math_utils import bandpower, spectral_quantile
 
 def compute_psd(
     signal_arr: np.ndarray,
@@ -260,18 +260,10 @@ def compute_median_frequency(signal_arr: np.ndarray, fs: float) -> float:
         return float(np.mean([compute_median_frequency(signal_arr[c], fs) for c in range(signal_arr.shape[0])]))
         
     f, psd = compute_psd(signal_arr, fs, method='welch')
-    
-    # Calculate cumulative power sum
-    cumulative_power = np.cumsum(psd)
-    total_power = cumulative_power[-1]
 
     if _is_silent(signal_arr, f, psd):
         return 0.0
-
-    # Find index closest to 50% of total power
-    target = 0.5 * total_power
-    idx = np.searchsorted(cumulative_power, target)
-    return float(f[idx])
+    return spectral_quantile(f, psd, 0.5)
 
 
 def compute_mean_frequency(signal_arr: np.ndarray, fs: float) -> float:
@@ -336,13 +328,7 @@ def compute_spectral_edge_frequency(
         return float(np.mean([compute_spectral_edge_frequency(signal_arr[c], fs, percentile) for c in range(signal_arr.shape[0])]))
         
     f, psd = compute_psd(signal_arr, fs, method='welch')
-    
-    cumulative_power = np.cumsum(psd)
-    total_power = cumulative_power[-1]
 
     if _is_silent(signal_arr, f, psd):
         return 0.0
-
-    target = (percentile / 100.0) * total_power
-    idx = np.searchsorted(cumulative_power, target)
-    return float(f[idx])
+    return spectral_quantile(f, psd, percentile / 100.0)

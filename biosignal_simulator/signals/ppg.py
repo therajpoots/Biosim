@@ -46,8 +46,8 @@ References
   measurement. Physiol. Meas.
 - Elgendi, M. (2012). On the Analysis of Fingertip Photoplethysmogram Signals. Curr.
   Cardiol. Rev.
-- Charlton, P.H. et al. (2018). Wearable Photoplethysmography for Cardiovascular
-  Monitoring. Proceedings of the IEEE.
+- Charlton, P.H. et al. (2022). Wearable Photoplethysmography for Cardiovascular
+  Monitoring. Proceedings of the IEEE, 110(3), 355-381.
 """
 
 from __future__ import annotations

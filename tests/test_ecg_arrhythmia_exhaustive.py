@@ -1,5 +1,5 @@
 """
-Exhaustive, clinically-verified test suite for ECG arrhythmia and projection leads.
+Exhaustive test suite for ECG arrhythmias and projection leads.
 """
 import numpy as np
 import pytest

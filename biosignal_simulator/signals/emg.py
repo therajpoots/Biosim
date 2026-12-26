@@ -51,9 +51,9 @@ References
 ----------
 - Merletti, R. & Farina, D. (2016). Surface Electromyography. Wiley-IEEE Press.
 - Dumitru, D. et al. (2002). Electrodiagnostic Medicine. Hanley & Belfus.
-- Farina, D. et al. (2014). The Extraction of Neural Information from Surface EMG.
-  J Neural Eng.
-- Pino, L.J. et al. (2008). Surface EMG Decomposition Using High-Density Arrays.
+- Farina, D. et al. (2014). The Extraction of Neural Information from the Surface EMG for
+  the Control of Upper-Limb Prostheses. IEEE Trans. Neural Syst. Rehabil. Eng., 22(4),
+  797-809.
 """
 
 from __future__ import annotations
@@ -69,7 +69,8 @@ from scipy import signal as sp_signal
 from biosignal_simulator.core.base import BaseSignal
 from biosignal_simulator.core.config import EMGConfig
 from biosignal_simulator.core.math_utils import (
-    compute_rms, filter_white_noise, normalize_to_rms, slow_fluctuation, zero_phase_sosfilt
+    compute_rms, filter_white_noise, normalize_to_rms, slow_fluctuation, spectral_quantile,
+    zero_phase_sosfilt
 )
 
 
@@ -1350,17 +1351,8 @@ class EMGGenerator(BaseSignal):
         nperseg = min(256, max(n // 4, 8), n)
         freqs, psd = sp_signal.welch(emg, fs=fs, nperseg=nperseg)
         total_power = np.sum(psd)
-
-        if total_power > 0:
-            # Mean frequency (centroid)
-            mean_freq = float(np.sum(freqs * psd) / total_power)
-            # Median frequency (50th percentile of cumulative power)
-            cum_power = np.cumsum(psd)
-            median_idx = np.searchsorted(cum_power, 0.5 * cum_power[-1])
-            median_freq = float(freqs[min(median_idx, len(freqs) - 1)])
-        else:
-            mean_freq = 0.0
-            median_freq = 0.0
+        mean_freq = float(np.sum(freqs * psd) / total_power) if total_power > 0 else 0.0
+        median_freq = spectral_quantile(freqs, psd, 0.5)
 
         return {
             "rms_uv": rms,
@@ -1372,6 +1364,10 @@ class EMGGenerator(BaseSignal):
             "mean_freq_hz": mean_freq,
             "pathology": self.config.pathology,
         }
+
+    def compute_features(self) -> Dict[str, Any]:
+        """Same as `compute_emg_features()`, named as in the other signal generators."""
+        return self.compute_emg_features()
 
     def summary(self) -> Dict[str, Any]:
         """

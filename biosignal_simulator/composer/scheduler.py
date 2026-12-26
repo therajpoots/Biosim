@@ -63,6 +63,16 @@ class BaseSchedule(ABC):
     __radd__ = __add__
     __rmul__ = __mul__
 
+    def __sub__(self, other: Union[float, 'BaseSchedule']) -> 'CompositeSchedule':
+        if not isinstance(other, (numbers.Real, BaseSchedule)):
+            return NotImplemented
+        return self + other * -1.0
+
+    def __rsub__(self, other: float) -> 'CompositeSchedule':
+        if not isinstance(other, numbers.Real):
+            return NotImplemented
+        return self * -1.0 + other
+
     def __repr__(self) -> str:
         settings = ", ".join(
             f"{name}={value.tolist() if isinstance(value, np.ndarray) else value!r}"

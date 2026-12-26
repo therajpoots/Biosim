@@ -112,6 +112,17 @@ def test_cubic_spline_baseline_removal_works():
     assert np.std(remaining) < 0.2 * np.std(wander)
 
 
+@pytest.mark.parametrize("method", ['cubic_spline', 'double_median', 'iir_highpass', 'savitzky_golay'])
+def test_baseline_of_a_noisy_signal_can_be_removed(method):
+    """Only the clean signal of the generator itself could be corrected."""
+    generator = make_ecg(lead_type='12lead')
+    clean = generator.generate()
+    wander = 0.5 * np.sin(2 * np.pi * 0.2 * generator.t)
+    corrected = generator.remove_baseline(method, signal=clean + wander)
+    assert corrected.shape == clean.shape
+    assert np.std(corrected - clean) < 0.4 * np.std(wander)
+
+
 def test_analysis_uses_the_signal_returned_by_generate():
     """detect_peaks() and to_record() silently worked on a second random realisation."""
     generator = make_ecg()
@@ -209,6 +220,15 @@ def test_prd_of_a_zero_reference_is_infinite():
     assert distortion.compute_prd(np.zeros(10), np.ones(10)) == np.inf
 
 
+def test_median_frequency_is_not_rounded_to_the_frequency_grid():
+    """At 2 kHz the median frequency of an EMG moved in steps of 7.8 Hz."""
+    rng = np.random.default_rng(1)
+    for upper in (130.0, 134.0, 138.0):
+        sos = sp_signal.butter(8, [50.0, upper], btype='bandpass', fs=2000.0, output='sos')
+        noise = sp_signal.sosfilt(sos, rng.normal(size=400000))
+        assert spectral.compute_median_frequency(noise, 2000.0) == pytest.approx(25.0 + 0.5 * upper, abs=1.0)
+
+
 def test_unknown_psd_method_is_an_error():
     with pytest.raises(ValueError, match='wellch'):
         spectral.compute_psd(np.random.default_rng(0).normal(size=100), 100.0, method='wellch')
@@ -288,11 +308,54 @@ def test_beat_detection_finds_every_beat(lead, rhythm, heart_rate):
     assert all(np.min(np.abs(found - time)) < 0.06 for time in expected)
 
 
+@pytest.mark.parametrize("lead", ['II', 'V1'])
+def test_measured_qrs_duration_follows_the_configured_width(lead):
+    """The half-width of the R wave was returned, and qrs_width acted twice on the R wave."""
+    durations = []
+    for width in (0.06, 0.08, 0.12):
+        generator = make_ecg(fs=1000.0, qrs_width=width, lead_name=lead)
+        signal = generator.generate()
+        morphology = ecg_module.compute_qrs_morphology(signal, generator.detect_peaks(), 1000.0)
+        durations.append(morphology['mean_qrs_duration_ms'] / (1000.0 * width))
+    assert all(0.65 < share < 1.0 for share in durations)
+
+
+@pytest.mark.parametrize("rhythm, narrowest", [('rbbb', 0.13), ('lbbb', 0.14), ('wpw', 0.11)])
+def test_configured_qrs_width_is_used_for_conduction_disorders(rhythm, narrowest):
+    for configured, expected in ((0.08, narrowest), (0.17, 0.17)):
+        generator = make_ecg(rhythm_type=rhythm, qrs_width=configured)
+        generator.generate()
+        assert {beat.qrs_width for beat in generator.beat_events} == {expected}
+
+
 def test_rhythm_classification_of_atrial_fibrillation_and_empty_records():
     assert ecg_module.classify_rhythm_from_hrv({}) == 'unknown'
     generator = make_ecg(rhythm_type='afib', heart_rate=115.0, duration_s=60.0)
     generator.generate()
     assert ecg_module.classify_rhythm_from_hrv(generator.compute_hrv()) == 'afib'
+
+
+def atrial_waves(rhythm, seed):
+    """Atrial activity of 60 s at 500 Hz without the beats, as heart vector (X, Y, Z)."""
+    generator = make_ecg(rhythm_type=rhythm, duration_s=60.0, seed=seed)
+    beats = ecg_module.BeatEventGenerator(rhythm, 75.0, 0.05, 60.0, generator.rng, generator.config)
+    beats.generate()
+    return generator._add_rhythm_baseline(np.zeros((3, generator.n_samples)), generator.t, rhythm, beats)
+
+
+def test_fibrillation_waves_differ_between_records():
+    """Every record had the same tone of 6.0 Hz."""
+    centres = []
+    for seed in range(6):
+        frequency, power = sp_signal.welch(atrial_waves('afib', seed)[0], 500.0, nperseg=5000)
+        band = (frequency > 3.0) & (frequency < 9.0)
+        centres.append(np.average(frequency[band], weights=power[band]))
+    assert np.ptp(centres) > 0.3 and 4.5 < min(centres) and max(centres) < 7.5
+
+
+def test_flutter_waves_are_a_sawtooth():
+    """They were symmetric triangles."""
+    assert np.mean(np.diff(atrial_waves('aflutter', seed=1)[1]) > 0) == pytest.approx(0.25, abs=0.02)
 
 
 # =====================================================================
@@ -426,6 +489,16 @@ def test_noise_of_short_records(model_class, fs):
             warnings.simplefilter("ignore")
             noise = model_class(seed=1).generate(n_samples, fs)
         assert noise.shape == (n_samples,) and np.all(np.isfinite(noise))
+
+
+@pytest.mark.parametrize("model_class", NOISE_MODELS + [
+    bss.SensorDetachmentNoise, bss.PacketLossNoise, bss.QuantizationNoise,
+])
+def test_every_noise_model_is_applied_alike(model_class):
+    """Packet loss and quantization did not accept the sampling rate."""
+    signal = make_ecg().generate()
+    noisy, noise = model_class(seed=1).apply(signal, 500.0)
+    assert noisy == pytest.approx(signal + noise)
 
 
 @pytest.mark.parametrize("duration_s", [1, 5, 10])
@@ -563,7 +636,7 @@ def test_records_do_not_share_metadata():
 def test_schedule_arithmetic_and_levels():
     ramp = bss.RampSchedule([0.0, 1.0], [1.0, 1.0])
     t = np.array([0.0, 1.0])
-    for schedule in (2 * ramp, 1 + ramp, ramp * np.int64(2)):
+    for schedule in (2 * ramp, 1 + ramp, ramp * np.int64(2), 3 - ramp, ramp - (-1), 3 * ramp - ramp):
         assert np.allclose(schedule.get_envelope(t), 2.0)
     steps = bss.StepSchedule([2.0, 4.0], [1.0, 2.0, 3.0])
     assert np.allclose(steps.get_envelope(np.array([0.0, 2.0, 4.0])), [1.0, 2.0, 3.0])

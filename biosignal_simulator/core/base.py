@@ -542,7 +542,11 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
                 
         return y
         
-    def remove_baseline(self, method: Union[str, BaselineRemovalMethod] = 'cubic_spline') -> np.ndarray:
+    def remove_baseline(
+        self,
+        method: Union[str, BaselineRemovalMethod] = 'cubic_spline',
+        signal: Optional[np.ndarray] = None
+    ) -> np.ndarray:
         """
         Estimate and remove baseline drift or DC offset from the signal.
         
@@ -567,6 +571,9 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
         method : Union[str, BaselineRemovalMethod]
             The baseline removal algorithm: 'mean', 'linear', 'cubic_spline', 'iir_highpass',
             'savitzky_golay', or 'double_median' (default: 'cubic_spline').
+        signal : Optional[np.ndarray]
+            Signal to correct, at the sampling rate of the generator, for example the noisy
+            version of a generated signal. Defaults to the current realisation.
             
         Returns
         -------
@@ -578,7 +585,7 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
         ValueError
             If an unsupported method is supplied.
         """
-        signal = self.generate_cached()
+        signal = self.generate_cached() if signal is None else np.asarray(signal, dtype=np.float64)
         
         # Resolve method enum
         if isinstance(method, str):
@@ -592,13 +599,9 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
         else:
             method_enum = method
             
-        if self.multichannel:
-            corrected = np.zeros_like(signal)
-            for c in range(self.n_channels):
-                corrected[c] = self._remove_baseline_1d(signal[c], method_enum)
-            return corrected
-        else:
-            return self._remove_baseline_1d(signal, method_enum)
+        if signal.ndim == 2:
+            return np.array([self._remove_baseline_1d(channel, method_enum) for channel in signal])
+        return self._remove_baseline_1d(signal, method_enum)
             
     def _remove_baseline_1d(self, x: np.ndarray, method: BaselineRemovalMethod) -> np.ndarray:
         """Apply baseline correction on a 1-D array."""

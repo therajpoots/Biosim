@@ -925,8 +925,9 @@ class SignalRecord:
         return cls.from_dict(data)
         
     def __repr__(self) -> str:
+        snr = "None" if self.snr_db is None else f"{self.snr_db:.2f} dB"
         return (
             f"SignalRecord(type={self.signal_type}, fs={self.fs}, "
-            f"samples={len(self.t)}, channels={self._n_channels}, snr={self.snr_db})"
+            f"samples={len(self.t)}, channels={self._n_channels}, snr={snr})"
         )
 

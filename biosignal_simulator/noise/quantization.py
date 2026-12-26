@@ -129,7 +129,7 @@ class QuantizationNoise(BaseNoiseModel):
         n_uniform = 3 if self.config.dither else 1
         return np.sum(self.rng.uniform(-0.5 * delta, 0.5 * delta, size=(n_uniform, n_samples)), axis=0)
 
-    def apply(self, signal: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def apply(self, signal: np.ndarray, fs: Optional[float] = None) -> Tuple[np.ndarray, np.ndarray]:
         """
         Quantize an input signal, returning the discrete result and the error.
         
@@ -137,6 +137,8 @@ class QuantizationNoise(BaseNoiseModel):
         ----------
         signal : np.ndarray
             Continuous-value input signal array. Can be 1-D or 2-D.
+        fs : Optional[float]
+            Not used; accepted so that all noise models can be applied alike.
             
         Returns
         -------

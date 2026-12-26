@@ -895,7 +895,10 @@ class BiosignalImporter:
                     metadata = parsed
                     break
 
-        df = pd.read_csv(path, sep=delimiter, comment='#', float_precision='round_trip')
+        # Read the numbers exactly, which is the default from pandas 3.1 on
+        pandas_version = tuple(int(part) for part in pd.__version__.split('.')[:2])
+        options = {'float_precision': 'round_trip'} if pandas_version < (3, 1) else {}
+        df = pd.read_csv(path, sep=delimiter, comment='#', **options)
 
         # Time in seconds from the start; absolute timestamps are stored as text
         time_column = next((name for name in ('time_s', 'timestamp') if name in df.columns), df.columns[0])

@@ -52,7 +52,9 @@ from scipy import signal as sp_signal
 
 from biosignal_simulator.core.base import BaseSignal
 from biosignal_simulator.core.config import EEGConfig
-from biosignal_simulator.core.math_utils import filter_white_noise, normalize_to_rms, spectral_shape
+from biosignal_simulator.core.math_utils import (
+    filter_white_noise, normalize_to_rms, spectral_quantile, spectral_shape
+)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1720,13 +1722,13 @@ class EEGGenerator(BaseSignal):
 
     def _inject_rem_transients(self, channels: np.ndarray, t: np.ndarray) -> np.ndarray:
         """
-        Inject REM sleep transients: sawtooth waves and rapid eye movement artifacts.
+        Inject REM sleep transients: sawtooth waves.
 
         REM sleep features:
         - Sawtooth waves: 2-6 Hz notched theta, frontal-central
         - Low-amplitude mixed-frequency background
         - Tonic EMG suppression (not modeled here)
-        - Phasic bursts of rapid eye movements (EOG artifact injection)
+        - Phasic bursts of rapid eye movements (not modeled here)
 
         Parameters
         ----------
@@ -2285,12 +2287,7 @@ def compute_sleep_staging_features(
         # Spectral edge frequency (95th percentile)
         freqs = band_data.get("freqs", np.array([0.0]))
         psd = band_data.get("psd", np.array([1.0]))
-        cum_power = np.cumsum(psd)
-        if cum_power[-1] > 0:
-            sef95_idx = np.searchsorted(cum_power, 0.95 * cum_power[-1])
-            sef95 = float(freqs[min(sef95_idx, len(freqs) - 1)])
-        else:
-            sef95 = 0.0
+        sef95 = spectral_quantile(freqs, psd, 0.95)
 
         features.append({
             "epoch": ep,

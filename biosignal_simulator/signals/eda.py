@@ -45,8 +45,8 @@ References
 - Boucsein, W. (2012). Electrodermal Activity, 2nd Ed. Springer.
 - Benedek, M. & Kaernbach, C. (2010). A continuous measure of phasic
   electrodermal activity. J. Neurosci. Methods.
-- Lim, C.L. et al. (1997). A decomposition method for dermal and epidermal
-  EDA. Psychophysiology.
+- Lim, C.L. et al. (1997). Decomposing skin conductance into tonic and phasic
+  components. Int. J. Psychophysiol., 25(2), 97-109.
 - Electrodermal Activity Processing Toolkit (neurokit2): MIT License.
 """
 

@@ -94,7 +94,7 @@ def filter_white_noise(sos: np.ndarray, noise: np.ndarray) -> np.ndarray:
         return noise.copy()
 
     # Six time constants of the slowest pole
-    slowest_pole = np.max(np.abs(sp_signal.sos2zpk(sos)[1]))
+    slowest_pole = max(np.max(np.abs(np.roots(section[3:]))) for section in sos)
     settle = int(np.ceil(6.0 / max(-np.log(slowest_pole), 1e-9))) if slowest_pole > 0.0 else 1
 
     rng = np.random.default_rng(np.frombuffer(noise[:4].tobytes(), dtype=np.uint32))
@@ -320,6 +320,35 @@ def bandpower(
         return 0.0
     grid = np.concatenate(([low], f[(f > low) & (f < high)], [high]))
     return float(trapezoid(np.interp(grid, f, psd), grid))
+
+
+def spectral_quantile(f: np.ndarray, psd: np.ndarray, share: float) -> float:
+    """
+    Frequency below which a share of the total power lies.
+
+    The power of every bin is spread evenly over its width, so the result is not rounded
+    to the frequency grid of the spectrum. A share of 0.5 gives the median frequency and
+    0.95 the spectral edge frequency.
+
+    Parameters
+    ----------
+    f : np.ndarray
+        Frequencies of the spectrum in ascending order.
+    psd : np.ndarray
+        Power spectral density at these frequencies.
+    share : float
+        Share of the total power in [0, 1].
+
+    Returns
+    -------
+    float
+        Frequency in the unit of `f`. Returns 0.0 for a spectrum without power.
+    """
+    cumulative = np.concatenate(([0.0], np.cumsum(psd)))
+    if not cumulative[-1] > 0.0:
+        return 0.0
+    edges = np.concatenate((f[:1], 0.5 * (f[1:] + f[:-1]), f[-1:]))
+    return float(np.interp(share * cumulative[-1], cumulative, edges))
 
 
 def spectral_shape(n: int, fs: float, exponent: float) -> np.ndarray:

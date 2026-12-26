@@ -50,7 +50,6 @@ References
 ----------
 - Tobin, M.J. (2006). Principles and Practice of Mechanical Ventilation. McGraw-Hill.
 - Douglas, C.G. & Haldane, J.S. (1909). The regulation of normal breathing. J. Physiol.
-- Ranft, J. et al. (2021). Respiratory Monitoring in Clinical Applications. Respir. Physiol. Neurobiol.
 """
 
 from __future__ import annotations

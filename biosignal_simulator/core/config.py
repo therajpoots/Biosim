@@ -95,9 +95,10 @@ class ECGConfig:
     t_amplitude : float
         Ventricular repolarization (T wave) source amplitude in mV.
     qrs_width : float
-        Duration of the QRS complex in seconds.
+        Duration of the QRS complex in seconds. It is at least 0.13 for 'rbbb', 0.14 for
+        'lbbb' and 0.11 for 'wpw'; ectopic and escape beats have a random width of their own.
     pr_interval : float
-        PR interval duration in seconds.
+        PR interval duration in seconds (at most 0.09 for 'wpw').
     st_elevation : float
         ST segment shift of the heart vector in mV (positive: elevation, negative:
         depression); lead II shows about 0.6 of it. It applies to all conducted beats.
@@ -1160,7 +1161,6 @@ def sweep_config(config: T, param_name: str, values: List[Any]) -> List[T]:
     List[T]
         A list of configuration copies with the swept parameter applied.
     """
-    import copy
     if not hasattr(config, param_name):
         raise ValueError(f"Configuration {config.__class__.__name__} has no attribute '{param_name}'")
     swept = []
@@ -1174,7 +1174,7 @@ def sweep_config(config: T, param_name: str, values: List[Any]) -> List[T]:
             try:
                 cfg_copy.__post_init__()
             except Exception as exc:
-                # B-12 FIX: collect error and skip this value rather than raising
+                # Collect the error and skip this value rather than raising
                 warnings.warn(
                     f"sweep_config: value {val!r} for '{param_name}' failed validation "
                     f"and was skipped: {exc}",

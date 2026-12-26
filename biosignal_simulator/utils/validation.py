@@ -34,7 +34,7 @@ import numpy as np
 from scipy import signal as sp_signal
 from scipy.ndimage import uniform_filter1d
 
-from biosignal_simulator.core.math_utils import zero_phase_sosfilt
+from biosignal_simulator.core.math_utils import spectral_quantile, zero_phase_sosfilt
 from biosignal_simulator.core.record import SIGNAL_UNITS, to_serializable
 
 _trapz = getattr(np, 'trapezoid', getattr(np, 'trapz', None))
@@ -563,9 +563,7 @@ class PhysiologicalValidator:
         mnf = float(np.sum(f_masked * psd_masked) / total_power)
 
         # 2. Median Frequency (MDF)
-        cumulative_power = np.cumsum(psd_masked)
-        mdf_idx = int(np.searchsorted(cumulative_power, 0.5 * cumulative_power[-1]))
-        mdf = float(f_masked[mdf_idx])
+        mdf = spectral_quantile(f_masked, psd_masked, 0.5)
 
         metrics['mean_frequency_hz'] = mnf
         metrics['median_frequency_hz'] = mdf

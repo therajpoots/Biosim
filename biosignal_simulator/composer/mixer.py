@@ -135,8 +135,7 @@ class SignalMixer:
         for model_class in self._CASCADE:
             for name, model in cascade.items():
                 if isinstance(model, model_class):
-                    arguments = (noisy, fs) if model_class is SensorDetachmentNoise else (noisy,)
-                    noisy, noise_components[name] = model.apply(*arguments)
+                    noisy, noise_components[name] = model.apply(noisy, fs)
 
         # Achieved SNR statistics
         p_noise_actual = np.mean(np.square(noisy - clean))
