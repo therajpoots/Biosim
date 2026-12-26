@@ -1,11 +1,13 @@
 """
 BioSignal Simulator Input/Output (I/O) Engine.
 
-This module provides exhaustive, clinical-grade utilities to export and import
-physiological signals and their corresponding metadata. It supports compressed
-NumPy archives, pandas DataFrames, formatted CSV files, structured HDF5,
-European Data Format (EDF) binary files, PhysioNet WFDB format 16 and format 212
-binary/header pairs, MATLAB workspace files, and raw/compressed JSON.
+This module provides utilities to export and import physiological signals and their
+corresponding metadata. It supports compressed NumPy archives, pandas DataFrames,
+formatted CSV files, structured HDF5, European Data Format (EDF) binary files,
+PhysioNet WFDB binary/header pairs, MATLAB workspace files, and raw/compressed JSON.
+
+NumPy, HDF5, MATLAB, CSV and JSON files keep a record exactly, with all parameters. EDF and
+WFDB store 16-bit (or 12-bit) integers and only the most important metadata.
 
 ================================================================================
 EDF (European Data Format) File Structure:
@@ -40,9 +42,11 @@ WFDB (PhysioNet Waveform Database) File Structure:
 ================================================================================
 Header File (.hea):
 - ASCII file describing signal names, formats, gains, baseline offsets, etc.
+- One line per signal: file format gain(baseline)/unit resolution zero first checksum 0 name
 Binary File (.dat):
 - Format 16: Interleaved 16-bit 2's complement integers.
 - Format 212: Three bytes represent two 12-bit samples (little-endian packed nibbles).
+The most negative integer of both formats marks a missing sample.
 
 Mathematical Quantization Scaling:
 For scaling a physical signal $x[n]$ to digital integer $d[n]$:
@@ -51,59 +55,400 @@ For reconstruction back to physical scale:
 $$\\hat{x}[n] = x_{\\text{phys,min}} + \\frac{d[n] - d_{\\text{min}}}{d_{\\text{max}} - d_{\\text{min}}} \\times (x_{\\text{phys,max}} - x_{\\text{phys,min}})$$
 """
 
-import os
-import json
-import gzip
 import datetime
+import gzip
+import json
+import math
+import os
+import re
 import warnings
-from typing import Optional, Union, List, Dict, Tuple, Any
+from fractions import Fraction
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+
 import numpy as np
 
-from biosignal_simulator.core.record import SignalRecord
+from biosignal_simulator.core.record import SignalRecord, to_serializable
+
+
+# =====================================================================
+# Helpers shared by the formats
+# =====================================================================
+
+class _Channel(NamedTuple):
+    """One channel of a record in a format that stores a flat list of signals."""
+    role: str  # 'clean', 'noisy' or 'noise'
+    component: str  # Name of the noise component, empty for the other roles
+    index: Optional[int]  # Channel number, None for single-channel records
+    samples: np.ndarray
+
+    @property
+    def label(self) -> str:
+        """Compact name, e.g. 'CLEAN', 'NOISY_CH3' or 'N_GaussianNoise_CH0'."""
+        name = f"N_{self.component}" if self.role == 'noise' else self.role.upper()
+        if self.index is not None:
+            return f"{name}_CH{self.index}"
+        # A component name that itself ends in a channel number needs an explicit one
+        return f"{name}_CH0" if re.search(r'_CH\d+$', name, flags=re.IGNORECASE) else name
+
+
+def _list_channels(record: SignalRecord, include_noise: bool = True) -> List[_Channel]:
+    """All channels of a record: clean, noisy, then the noise components."""
+    groups = [('clean', '', record.clean), ('noisy', '', record.noisy)]
+    if include_noise:
+        groups += [('noise', name, component) for name, component in record.noise_components.items()]
+
+    channels = []
+    for role, component, samples in groups:
+        if samples.ndim == 1:
+            channels.append(_Channel(role, component, None, samples))
+        else:
+            channels += [_Channel(role, component, c, channel) for c, channel in enumerate(samples)]
+    return channels
+
+
+def _stack_channels(channels: List[_Channel]) -> np.ndarray:
+    """Join channels in the order of their numbers; a single one gives a 1-D array."""
+    ordered = sorted(channels, key=lambda channel: channel.index or 0)
+    return ordered[0].samples if len(ordered) == 1 else np.stack([channel.samples for channel in ordered])
+
+
+def _record_from_channels(channels: List[_Channel], fs: float, signal_type: str, **fields: Any) -> SignalRecord:
+    """
+    Build a record from a flat list of channels.
+
+    Files from other sources have neither clean nor noisy channels; their signals are
+    used for both.
+    """
+    groups: Dict[Tuple[str, str], List[_Channel]] = {}
+    for channel in channels:
+        groups.setdefault((channel.role, channel.component), []).append(channel)
+
+    clean = _stack_channels(groups[('clean', '')]) if ('clean', '') in groups else None
+    noisy = _stack_channels(groups[('noisy', '')]) if ('noisy', '') in groups else None
+    if clean is None and noisy is None:
+        clean = noisy = _stack_channels(groups[('recorded', '')])
+    elif clean is None:
+        clean = noisy.copy()
+    elif noisy is None:
+        noisy = clean.copy()
+
+    return SignalRecord(
+        signal_type=signal_type,
+        fs=fs,
+        t=np.arange(clean.shape[-1]) / fs,
+        clean=clean,
+        noisy=noisy,
+        noise_components={
+            component: _stack_channels(members)
+            for (role, component), members in groups.items() if role == 'noise'
+        },
+        **fields
+    )
+
+
+def _measured_snr_db(clean: np.ndarray, noisy: np.ndarray) -> Optional[float]:
+    """SNR of a stored record; None if both signals are the same."""
+    p_signal = np.mean(np.square(clean))
+    p_noise = np.mean(np.square(noisy - clean))
+    if p_signal <= 0.0 or p_noise <= 0.0:
+        return None
+    return float(10.0 * np.log10(p_signal / p_noise))
+
+
+def _metadata_dict(record: SignalRecord) -> Dict[str, Any]:
+    """Everything of a record except the arrays, as plain JSON types."""
+    return to_serializable({
+        'signal_type': record.signal_type,
+        'fs': record.fs,
+        'snr_db': record.snr_db,
+        'target_snr_db': record.target_snr_db,
+        'signal_params': record.signal_params,
+        'noise_params': record.noise_params,
+        'metadata': record.metadata,
+        'uuid': record._metadata_obj.uuid,
+        'timestamp': record._metadata_obj.timestamp,
+    })
+
+
+def _record_from_arrays(
+    t: np.ndarray,
+    clean: np.ndarray,
+    noisy: np.ndarray,
+    noise_components: Dict[str, np.ndarray],
+    metadata: Dict[str, Any]
+) -> SignalRecord:
+    """Rebuild a record from its arrays and the dictionary written by `_metadata_dict`."""
+    return SignalRecord.from_dict({
+        'signal_type': 'unknown',
+        **{key: value for key, value in metadata.items() if value is not None},
+        't': t,
+        'clean': clean,
+        'noisy': noisy,
+        'noise_components': noise_components,
+    })
+
+
+def _prepare_directory(path: str) -> None:
+    """Create the parent directory of an output file."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+
+
+def _guess_signal_type(labels: List[str]) -> str:
+    """Deduce the signal type from channel names, including common clinical ones."""
+    ecg_leads = {'MLI', 'MLII', 'MLIII', 'I', 'II', 'III', 'AVR', 'AVL', 'AVF', 'V', 'V1', 'V2', 'V3', 'V4', 'V5', 'V6'}
+    aliases = {'PLETH': 'ppg', 'GSR': 'eda'}
+    for label in labels:
+        for word in re.split(r'[^A-Za-z0-9]+', label):
+            if word.lower() in ('ecg', 'eeg', 'emg', 'ppg', 'eda', 'resp'):
+                return word.lower()
+            if word.upper() in ecg_leads:
+                return 'ecg'
+            if word.upper() in aliases:
+                return aliases[word.upper()]
+    return 'unknown'
+
+
+# =====================================================================
+# European Data Format
+# =====================================================================
+
+_EDF_DIGITAL_MIN, _EDF_DIGITAL_MAX = -32768, 32767
+
+
+def _edf_text(text: str, width: int) -> bytes:
+    """Left-aligned ASCII field of fixed width; other characters become spaces."""
+    ascii_only = "".join(c if 32 <= ord(c) < 127 else " " for c in str(text))
+    return f"{ascii_only:<{width}}"[:width].encode('ascii')
+
+
+def _edf_limit(value: float, upward: bool) -> str:
+    """
+    Text of a physical limit within the 8 characters that EDF allows.
+
+    It is rounded away from the signal, so that no sample lies outside the limits. The
+    decimal notation is preferred, because not every EDF reader accepts exponents.
+    """
+    round_outward = math.ceil if upward else math.floor
+    for decimals in range(6, -1, -1):
+        text = f"{round_outward(value * 10.0 ** decimals) / 10.0 ** decimals:.{decimals}f}"
+        if len(text) <= 8:
+            if abs(float(text) - value) <= 1e-3 * abs(value):
+                return text
+            break
+
+    exponent = math.floor(math.log10(abs(value)))
+    for decimals in range(3, -1, -1):
+        mantissa = round_outward(value * 10.0 ** (decimals - exponent)) / 10.0 ** decimals
+        text = f"{mantissa * 10.0 ** exponent:.{decimals}E}"
+        if len(text) <= 8:
+            return text
+    raise ValueError(f"The amplitude {value} cannot be stored in an EDF header.")
+
+
+def _edf_block(fs: float, requested_duration_s: float, n_signals: int) -> Tuple[int, str]:
+    """
+    Samples per data record and the text of its duration.
+
+    The sampling rate of an EDF file is the ratio of the two, so the duration is changed
+    if the requested one does not give the exact rate, e.g. to 10 s for 33.3 Hz.
+    """
+    def duration_text(duration: float) -> str:
+        texts = (f"{duration:.{digits}g}" for digits in range(8, 0, -1))
+        return next(text for text in texts if len(text) <= 8)
+
+    n_samples = int(np.round(requested_duration_s * fs))
+    if n_samples <= 0:
+        raise ValueError("Record duration is too small for sampling rate.")
+    text = duration_text(n_samples / fs)
+    if np.isclose(n_samples / float(text), fs, rtol=1e-12):
+        return n_samples, text
+
+    ratio = Fraction(fs).limit_denominator(60)
+    n_exact = ratio.numerator * max(1, round(requested_duration_s / ratio.denominator))
+    if np.isclose(float(ratio), fs, rtol=1e-12) and n_exact * n_signals * 2 <= 10_000_000:
+        return n_exact, duration_text(n_exact / fs)
+    return n_samples, text
+
+
+def _write_edf(
+    path: str,
+    channels: List[_Channel],
+    record: SignalRecord,
+    record_duration_s: float,
+    patient_id: str,
+    recording_id: str
+) -> None:
+    """Write channels of a record as EDF signals."""
+    n_samples = len(record.t)
+    samples_per_block, duration = _edf_block(record.fs, record_duration_s, len(channels))
+    n_blocks = -(-n_samples // samples_per_block)
+
+    fields: Dict[str, List[bytes]] = {name: [] for name in (
+        'label', 'transducer', 'dimension', 'physical_min', 'physical_max',
+        'digital_min', 'digital_max', 'prefilter', 'samples', 'reserved'
+    )}
+    digital = np.empty((len(channels), n_blocks, samples_per_block), dtype='<i2')
+    for i, channel in enumerate(channels):
+        if not np.all(np.isfinite(channel.samples)):
+            raise ValueError(f"EDF cannot store the NaN or infinite values of '{channel.label}'.")
+
+        low, high = float(np.min(channel.samples)), float(np.max(channel.samples))
+        if high - low <= 1e-9 * max(abs(low), abs(high)):
+            low, high = low - 0.5, low + 0.5  # Constant signal
+        low_text, high_text = _edf_limit(low, upward=False), _edf_limit(high, upward=True)
+
+        # Scale with the limits as they are written, so readers get the same amplitudes
+        low, high = float(low_text), float(high_text)
+        steps = _EDF_DIGITAL_MAX - _EDF_DIGITAL_MIN
+        codes = np.round((channel.samples - low) / (high - low) * steps) + _EDF_DIGITAL_MIN
+        codes = np.clip(codes, _EDF_DIGITAL_MIN, _EDF_DIGITAL_MAX)
+        digital[i] = np.pad(codes, (0, n_blocks * samples_per_block - n_samples), mode='edge').reshape(n_blocks, -1)
+
+        prefix = "" if channel.role == 'noise' else f"{record.signal_type.upper()} "
+        index = "" if channel.index is None else channel.index
+        fields['label'].append(_edf_text(prefix + channel.label, 16))
+        fields['transducer'].append(_edf_text(f"BioSim;{channel.role};{channel.component};{index}", 80))
+        fields['dimension'].append(_edf_text(record.unit, 8))
+        fields['physical_min'].append(_edf_text(low_text, 8))
+        fields['physical_max'].append(_edf_text(high_text, 8))
+        fields['digital_min'].append(_edf_text(str(_EDF_DIGITAL_MIN), 8))
+        fields['digital_max'].append(_edf_text(str(_EDF_DIGITAL_MAX), 8))
+        fields['prefilter'].append(_edf_text("None", 80))
+        fields['samples'].append(_edf_text(str(samples_per_block), 8))
+        fields['reserved'].append(_edf_text("", 32))
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    header = b"".join([
+        _edf_text("0", 8),
+        _edf_text(patient_id, 80),
+        _edf_text(recording_id, 80),
+        _edf_text(now.strftime("%d.%m.%y"), 8),
+        _edf_text(now.strftime("%H.%M.%S"), 8),
+        _edf_text(str(256 * (1 + len(channels))), 8),
+        # The last data record is filled up; the true length and exact rate are kept here
+        _edf_text(f"BioSim n={n_samples} fs={record.fs:.12g}", 44),
+        _edf_text(str(n_blocks), 8),
+        _edf_text(duration, 8),
+        _edf_text(str(len(channels)), 4),
+    ] + [b"".join(values) for values in fields.values()])
+
+    _prepare_directory(path)
+    with open(path, 'wb') as f:
+        f.write(header)
+        f.write(digital.transpose(1, 0, 2).tobytes())
+
+
+# =====================================================================
+# PhysioNet WFDB
+# =====================================================================
+
+def _pack_212(samples: np.ndarray) -> bytes:
+    """Pack 12-bit integers: two samples in three bytes, the last pair filled with zero."""
+    if len(samples) % 2:
+        samples = np.append(samples, 0)
+    codes = (samples & 0xFFF).reshape(-1, 2)
+    packed = np.empty((len(codes), 3), dtype=np.uint8)
+    packed[:, 0] = codes[:, 0] & 0xFF
+    packed[:, 1] = (codes[:, 0] >> 8) | ((codes[:, 1] >> 8) << 4)
+    packed[:, 2] = codes[:, 1] & 0xFF
+    return packed.tobytes()
+
+
+def _unpack_212(content: bytes) -> np.ndarray:
+    """Inverse of `_pack_212`."""
+    content += bytes(-len(content) % 3)
+    triples = np.frombuffer(content, dtype=np.uint8).reshape(-1, 3).astype(np.int32)
+    codes = np.empty((len(triples), 2), dtype=np.int32)
+    codes[:, 0] = triples[:, 0] | ((triples[:, 1] & 0x0F) << 8)
+    codes[:, 1] = triples[:, 2] | ((triples[:, 1] >> 4) << 8)
+    return np.where(codes >= 2048, codes - 4096, codes).ravel()
+
+
+# Decoder and code of a missing sample for each supported storage format
+_WFDB_FORMATS: Dict[int, Tuple[Callable[[bytes], np.ndarray], int]] = {
+    16: (lambda content: np.frombuffer(content[:len(content) // 2 * 2], '<i2').astype(np.int32), -32768),
+    32: (lambda content: np.frombuffer(content[:len(content) // 4 * 4], '<i4').astype(np.int64), -2 ** 31),
+    61: (lambda content: np.frombuffer(content[:len(content) // 2 * 2], '>i2').astype(np.int32), -32768),
+    80: (lambda content: np.frombuffer(content, np.uint8).astype(np.int32) - 128, -128),
+    212: (_unpack_212, -2048),
+}
+
+
+def _wfdb_base_path(path: str) -> str:
+    """Record path without the extension .hea or .dat."""
+    path = os.fspath(path)
+    root, extension = os.path.splitext(path)
+    return root if extension.lower() in ('.hea', '.dat') else path
+
+
+def _parse_wfdb_gain(text: str) -> Tuple[float, Optional[int], bool]:
+    """
+    Read a gain field as (gain, baseline, is_legacy).
+
+    The standard form is `200(1024)/mV`. BioSignal Simulator up to version 0.1.3 wrote
+    `200(mV)/1024`, which only its own importer understands.
+    """
+    legacy = re.fullmatch(r'([-+.\deE]+)\([^)\d-][^)]*\)/(-?\d+)', text)
+    if legacy:
+        return float(legacy.group(1)), int(legacy.group(2)), True
+    standard = re.fullmatch(r'([-+.\deE]+)(?:\((-?\d+)\))?(?:/\S+)?', text)
+    if not standard:
+        raise ValueError(f"Cannot read the gain '{text}' of the WFDB header.")
+    gain = float(standard.group(1))
+    baseline = int(standard.group(2)) if standard.group(2) is not None else None
+    return gain if gain != 0.0 else 200.0, baseline, False  # 0 means 'not calibrated', by default 200
+
+
+def _parse_channel_label(label: str) -> Tuple[str, str, Optional[int]]:
+    """Read (role, component, channel index) from a label such as 'NOISY_CH3' or 'N_Drift_CH0'."""
+    match = re.fullmatch(r'(.*?)(?:_CH(\d+))?', label.strip(), flags=re.IGNORECASE)
+    name = match.group(1)
+    index = int(match.group(2)) if match.group(2) else None
+    if name.upper().startswith('N_'):
+        return 'noise', name[2:], index
+    for role in ('clean', 'noisy'):
+        if role in name.lower():
+            return role, '', index
+    return 'recorded', '', index
+
 
 class BiosignalExporter:
     """
-    Exhaustive signal exporter supporting clinical binary and structured text formats.
+    Signal exporter supporting clinical binary and structured text formats.
     """
 
     @staticmethod
     def export_numpy(record: SignalRecord, path: str) -> None:
         """
         Export SignalRecord as a compressed NumPy archive (.npz).
-        
+
+        The arrays are `t`, `clean`, `noisy` and one per noise component under its own name;
+        `metadata_json` holds the parameters.
+
         Parameters
         ----------
         record : SignalRecord
             The signal record object to export.
         path : str
-            Target file path.
-            
+            Target file path. NumPy appends '.npz' if it is missing.
+
         Raises
         ------
         ValueError
-            If the record contains invalid shapes or empty data.
+            If a noise component has the name of one of the other arrays.
         """
-        if record.clean is None or len(record.clean) == 0:
-            raise ValueError("Cannot export empty SignalRecord.")
-            
-        metadata = {
-            'signal_type': record.signal_type,
-            'fs': record.fs,
-            'snr_db': record.snr_db,
-            'signal_params': record.signal_params,
-            'noise_params': record.noise_params,
-            'metadata': record.metadata
-        }
-        
-        # Ensure directory exists
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        
+        reserved = {'t', 'clean', 'noisy', 'metadata_json', 'file'} & set(record.noise_components)
+        if reserved:
+            raise ValueError(f"Noise components cannot be named {sorted(reserved)} in a NumPy archive.")
+
+        path = os.fspath(path)
+        _prepare_directory(path)
         np.savez_compressed(
             path,
             t=record.t,
             clean=record.clean,
             noisy=record.noisy,
-            metadata_json=json.dumps(metadata),
+            metadata_json=json.dumps(_metadata_dict(record)),
             **record.noise_components
         )
 
@@ -117,7 +462,7 @@ class BiosignalExporter:
     ) -> object:
         """
         Convert SignalRecord to a pandas DataFrame.
-        
+
         Parameters
         ----------
         record : SignalRecord
@@ -130,12 +475,13 @@ class BiosignalExporter:
             If True, generates absolute timestamps instead of relative seconds.
         start_datetime : datetime.datetime
             The reference datetime for absolute timestamps. Defaults to UTC now.
-            
+
         Returns
         -------
         pd.DataFrame
-            The constructed pandas DataFrame.
-            
+            Columns `clean`, `noisy` and `noise_<component>`, with the suffix `_ch<number>`
+            for multi-channel records.
+
         Raises
         ------
         ImportError
@@ -147,50 +493,24 @@ class BiosignalExporter:
             raise ImportError(
                 "pandas is required for DataFrame export. Install it with `pip install pandas`."
             )
-            
+
         data = {}
-        
-        # Setup channel dimensions
-        clean_data = record.clean
-        noisy_data = record.noisy
-        
-        if clean_data.ndim == 1:
-            data[f"{column_prefix}clean"] = clean_data
-            data[f"{column_prefix}noisy"] = noisy_data
-            for key, val in record.noise_components.items():
-                data[f"{column_prefix}noise_{key}"] = val
-        else:
-            n_ch = clean_data.shape[0]
-            for c in range(n_ch):
-                data[f"{column_prefix}clean_ch{c}"] = clean_data[c]
-                data[f"{column_prefix}noisy_ch{c}"] = noisy_data[c]
-                for key, val in record.noise_components.items():
-                    if val.ndim == 2:
-                        data[f"{column_prefix}noise_{key}_ch{c}"] = val[c]
-                    else:
-                        data[f"{column_prefix}noise_{key}"] = val
-                        
+        for channel in _list_channels(record):
+            name = f"noise_{channel.component}" if channel.role == 'noise' else channel.role
+            suffix = "" if channel.index is None else f"_ch{channel.index}"
+            data[f"{column_prefix}{name}{suffix}"] = channel.samples
         df = pd.DataFrame(data)
-        
-        # Construct index
+
         if absolute_time:
-            ref_dt = start_datetime or datetime.datetime.now(datetime.timezone.utc)
-            delta = pd.to_timedelta(record.t, unit='s')
-            timestamps = ref_dt + delta
-            if include_time_index:
-                df.index = timestamps
-                df.index.name = 'timestamp'
-            else:
-                df.insert(0, 'timestamp', timestamps)
-                if include_time_index:
-                    df.set_index('timestamp', inplace=True)
+            start = start_datetime or datetime.datetime.now(datetime.timezone.utc)
+            time_name, time_values = 'timestamp', start + pd.to_timedelta(record.t, unit='s')
         else:
-            if include_time_index:
-                df.index = record.t
-                df.index.name = 'time_s'
-            else:
-                df.insert(0, 'time_s', record.t)
-                
+            time_name, time_values = 'time_s', record.t
+
+        if include_time_index:
+            df.index = pd.Index(time_values, name=time_name)
+        else:
+            df.insert(0, time_name, time_values)
         return df
 
     @staticmethod
@@ -204,7 +524,7 @@ class BiosignalExporter:
     ) -> None:
         """
         Export SignalRecord to a CSV file with clinical metadata embedded in comments.
-        
+
         Parameters
         ----------
         record : SignalRecord
@@ -220,51 +540,43 @@ class BiosignalExporter:
         write_header_comments : bool
             If True, prefixes the file with JSON-formatted metadata comments.
         """
-        is_abs = timestamp_format.lower() == "absolute"
+        if timestamp_format.lower() not in ("relative", "absolute"):
+            raise ValueError(f"timestamp_format must be 'relative' or 'absolute', got '{timestamp_format}'.")
         df = BiosignalExporter.export_dataframe(
             record=record,
             include_time_index=True,
-            absolute_time=is_abs,
+            absolute_time=timestamp_format.lower() == "absolute",
             start_datetime=start_datetime
         )
-        
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        
+
+        _prepare_directory(path)
         with open(path, 'w', newline='', encoding='utf-8') as f:
             if write_header_comments:
-                metadata = {
-                    'signal_type': record.signal_type,
-                    'fs': record.fs,
-                    'snr_db': record.snr_db,
-                    'signal_params': record.signal_params,
-                    'noise_params': record.noise_params,
-                    'metadata': record.metadata,
-                    'export_time': datetime.datetime.now(datetime.timezone.utc).isoformat()
-                }
+                metadata = _metadata_dict(record)
+                metadata['export_time'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 f.write(f"# Metadata: {json.dumps(metadata)}\n")
-                
             df.to_csv(f, sep=delimiter)
 
     @staticmethod
     def export_hdf5(
         record: SignalRecord,
         path: str,
-        compression: str = "gzip",
+        compression: Optional[str] = "gzip",
         compression_opts: int = 4
     ) -> None:
         """
         Export SignalRecord to a structured HDF5 file with compression.
-        
+
         Parameters
         ----------
         record : SignalRecord
             SignalRecord to export.
         path : str
             HDF5 file path.
-        compression : str
-            Compression filter name (e.g. "gzip", "szip", None).
+        compression : Optional[str]
+            Compression filter name ("gzip", "lzf", "szip"), or None.
         compression_opts : int
-            Compression strength (1 to 9).
+            Compression strength (1 to 9) of "gzip"; the other filters do not use it.
         """
         try:
             import h5py
@@ -272,9 +584,18 @@ class BiosignalExporter:
             raise ImportError(
                 "h5py is required for HDF5 export. Install it with `pip install h5py`."
             )
-            
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        
+
+        filters: Dict[str, Any] = {'compression': compression}
+        if compression == 'gzip':
+            filters['compression_opts'] = compression_opts
+
+        def add_array(group: Any, name: str, values: np.ndarray) -> None:
+            # Chunks of whole channels for 1-D data, of 1000 samples of all channels otherwise
+            n_samples = values.shape[-1]
+            chunks = (min(10000, n_samples),) if values.ndim == 1 else (len(values), min(1000, n_samples))
+            group.create_dataset(name, data=values, chunks=chunks, **filters)
+
+        _prepare_directory(path)
         with h5py.File(path, 'w') as f:
             # Global Attributes
             f.attrs['file_format'] = "BioSignalSimulator_HDF5"
@@ -282,50 +603,24 @@ class BiosignalExporter:
             f.attrs['signal_type'] = record.signal_type
             f.attrs['snr_db'] = record.snr_db if record.snr_db is not None else float('nan')
             f.attrs['export_timestamp'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            
-            # Create core group
-            sig_grp = f.create_group('signal')
-            
-            # Chunk shape: process in blocks of 1000 or the signal size, whichever is smaller
-            n_samples = len(record.t)
-            chunk_t = (min(10000, n_samples),)
-            
-            if record.clean.ndim == 1:
-                chunk_sig = (min(10000, n_samples),)
-            else:
-                chunk_sig = (record.clean.shape[0], min(1000, n_samples))
-                
-            sig_grp.create_dataset(
-                't', data=record.t, chunks=chunk_t,
-                compression=compression, compression_opts=compression_opts
-            )
-            sig_grp.create_dataset(
-                'clean', data=record.clean, chunks=chunk_sig,
-                compression=compression, compression_opts=compression_opts
-            )
-            sig_grp.create_dataset(
-                'noisy', data=record.noisy, chunks=chunk_sig,
-                compression=compression, compression_opts=compression_opts
-            )
-            
-            # Noise subcomponents group
-            noise_grp = f.create_group('noise')
+
+            signal_group = f.create_group('signal')
+            add_array(signal_group, 't', record.t)
+            add_array(signal_group, 'clean', record.clean)
+            add_array(signal_group, 'noisy', record.noisy)
+
+            noise_group = f.create_group('noise')
+            noise_group.attrs['component_order'] = json.dumps(list(record.noise_components))
             for name, component in record.noise_components.items():
-                k_grp = noise_grp.create_group(name)
-                if component.ndim == 1:
-                    c_chunk = (min(10000, n_samples),)
-                else:
-                    c_chunk = (component.shape[0], min(1000, n_samples))
-                k_grp.create_dataset(
-                    'samples', data=component, chunks=c_chunk,
-                    compression=compression, compression_opts=compression_opts
-                )
-                
-            # Metadata configuration subtrees
-            meta_grp = f.create_group('metadata')
-            meta_grp.create_dataset('signal_params', data=json.dumps(record.signal_params))
-            meta_grp.create_dataset('noise_params', data=json.dumps(record.noise_params))
-            meta_grp.create_dataset('custom_meta', data=json.dumps(record.metadata))
+                add_array(noise_group.create_group(name), 'samples', component)
+
+            # Parameter subtrees, and everything together for the importer
+            metadata = _metadata_dict(record)
+            metadata_group = f.create_group('metadata')
+            metadata_group.create_dataset('signal_params', data=json.dumps(metadata['signal_params']))
+            metadata_group.create_dataset('noise_params', data=json.dumps(metadata['noise_params']))
+            metadata_group.create_dataset('custom_meta', data=json.dumps(metadata['metadata']))
+            metadata_group.create_dataset('record_info', data=json.dumps(metadata))
 
     @staticmethod
     def export_edf(
@@ -336,238 +631,58 @@ class BiosignalExporter:
         recording_id: str = "Recording_01"
     ) -> None:
         """
-        Export multi-channel SignalRecord to a fully compliant European Data Format (EDF) file.
-        
+        Export a SignalRecord to a European Data Format (EDF) file.
+
+        All clean, noisy and noise channels are stored with 16 bits over the range of the
+        channel. The last data record is filled with the final value; the importer of this
+        library removes the filling again.
+
         Parameters
         ----------
         record : SignalRecord
-            The signal record object containing multi-channel signals.
+            The signal record object to export.
         path : str
             The output EDF file path.
         record_duration_s : float
-            Duration of an EDF record block in seconds. Default is 1.0 s.
+            Duration of an EDF record block in seconds. Default is 1.0 s. It is extended if
+            the sampling rate has no whole number of samples in it.
         patient_id : str
             EDF Local Patient Identification (max 80 chars).
         recording_id : str
             EDF Local Recording Identification (max 80 chars).
         """
-        # Determine signals list to export: clean, noisy, and noise components
-        # Order: 
-        # Channels 0..C-1 of Clean
-        # Channels 0..C-1 of Noisy
-        # Noise component channels
-        signals_to_write: List[Tuple[str, np.ndarray]] = []
-        
-        c_shape = record.clean.shape
-        n_channels = 1 if record.clean.ndim == 1 else c_shape[0]
-        n_samples = len(record.t)
-        
-        for c in range(n_channels):
-            lbl = f"CLEAN_CH{c}" if record.clean.ndim > 1 else "CLEAN"
-            val = record.clean[c] if record.clean.ndim > 1 else record.clean
-            signals_to_write.append((lbl, val))
-            
-        for c in range(n_channels):
-            lbl = f"NOISY_CH{c}" if record.noisy.ndim > 1 else "NOISY"
-            val = record.noisy[c] if record.noisy.ndim > 1 else record.noisy
-            signals_to_write.append((lbl, val))
-            
-        for name, comp in record.noise_components.items():
-            for c in range(n_channels):
-                lbl = f"N_{name.upper()}_CH{c}" if comp.ndim > 1 else f"N_{name.upper()}"
-                val = comp[c] if comp.ndim > 1 else comp
-                signals_to_write.append((lbl, val))
-                
-        ns = len(signals_to_write)
-        fs = record.fs
-        
-        # Samples per block record for each signal
-        samples_per_rec = int(np.round(record_duration_s * fs))
-        if samples_per_rec <= 0:
-            raise ValueError("Record duration is too small for sampling rate.")
-            
-        # Determine total records
-        num_records = n_samples // samples_per_rec
-        if num_records == 0:
-            num_records = 1
-            # Adjust padding if needed
-            
-        actual_samples_needed = num_records * samples_per_rec
-        
-        # Build headers
-        def ascii_pad(s: str, width: int) -> bytes:
-            s_clean = "".join([c if ord(c) < 128 else " " for c in s])
-            return f"{s_clean:<{width}}".encode('ascii')[:width]
-            
-        now = datetime.datetime.now(datetime.timezone.utc)
-        startdate_str = now.strftime("%d.%m.%y")
-        starttime_str = now.strftime("%H.%M.%S")
-        
-        header_bytes = 256 + 256 * ns
-        
-        h_version = ascii_pad("0", 8)
-        h_patient = ascii_pad(patient_id, 80)
-        h_record = ascii_pad(recording_id, 80)
-        h_startdate = ascii_pad(startdate_str, 8)
-        h_starttime = ascii_pad(starttime_str, 8)
-        h_header_len = ascii_pad(str(header_bytes), 8)
-        h_reserved = ascii_pad("BioSignalSimulator", 44)
-        h_n_records = ascii_pad(str(num_records), 8)
-        h_dur_record = ascii_pad(f"{record_duration_s:.6f}", 8)
-        h_n_signals = ascii_pad(str(ns), 4)
-        
-        header_part1 = (
-            h_version + h_patient + h_record + h_startdate + h_starttime +
-            h_header_len + h_reserved + h_n_records + h_dur_record + h_n_signals
-        )
-        
-        # Signal headers arrays
-        s_labels = []
-        s_transducers = []
-        s_dimensions = []
-        s_phys_mins = []
-        s_phys_maxs = []
-        s_dig_mins = []
-        s_dig_maxs = []
-        s_prefilters = []
-        s_nsamples = []
-        s_reserveds = []
-        
-        dig_min = -32768
-        dig_max = 32767
-        
-        # Calculate limits and scaling for each signal
-        signals_processed = []
-        phys_limits = []
-        
-        for label, val in signals_to_write:
-            # Resample or pad/trim to match actual samples needed
-            if len(val) >= actual_samples_needed:
-                truncated = val[:actual_samples_needed]
-            else:
-                truncated = np.pad(val, (0, actual_samples_needed - len(val)), mode='edge')
-            signals_processed.append(truncated)
-            
-            p_min = float(np.min(truncated))
-            p_max = float(np.max(truncated))
-            if np.isclose(p_max, p_min):
-                p_max = p_min + 1.0
-                
-            phys_limits.append((p_min, p_max))
-            
-            s_labels.append(ascii_pad(label, 16))
-            s_transducers.append(ascii_pad("Simulation", 80))
-            s_dimensions.append(ascii_pad("mV" if "N_" not in label else "a.u.", 8))
-            s_phys_mins.append(ascii_pad(f"{p_min:.4f}", 8))
-            s_phys_maxs.append(ascii_pad(f"{p_max:.4f}", 8))
-            s_dig_mins.append(ascii_pad(str(dig_min), 8))
-            s_dig_maxs.append(ascii_pad(str(dig_max), 8))
-            s_prefilters.append(ascii_pad("None", 80))
-            s_nsamples.append(ascii_pad(str(samples_per_rec), 8))
-            s_reserveds.append(ascii_pad("", 32))
-            
-        header_part2 = (
-            b"".join(s_labels) + b"".join(s_transducers) + b"".join(s_dimensions) +
-            b"".join(s_phys_mins) + b"".join(s_phys_maxs) + b"".join(s_dig_mins) +
-            b"".join(s_dig_maxs) + b"".join(s_prefilters) + b"".join(s_nsamples) +
-            b"".join(s_reserveds)
-        )
-        
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        
-        with open(path, 'wb') as f:
-            f.write(header_part1 + header_part2)
-            
-            # Write data records
-            for r in range(num_records):
-                for s_idx in range(ns):
-                    start = r * samples_per_rec
-                    end = start + samples_per_rec
-                    segment = signals_processed[s_idx][start:end]
-                    
-                    p_min, p_max = phys_limits[s_idx]
-                    
-                    # Convert to digital 16-bit integers
-                    scaled = dig_min + (segment - p_min) / (p_max - p_min) * (dig_max - dig_min)
-                    int16_data = np.clip(np.round(scaled), dig_min, dig_max).astype(np.int16)
-                    f.write(int16_data.tobytes())
+        _write_edf(path, _list_channels(record), record, record_duration_s, patient_id, recording_id)
 
     @staticmethod
     def export_edf_lite(record: SignalRecord, path: str, use_clean: bool = False) -> None:
-        """Export the single-channel signal to a European Data Format (EDF) file.
-        
-        Generates a valid EDF file from either the clean or noisy signal.
         """
-        signal_data = record.clean if use_clean else record.noisy
-        
-        # We only support single-channel for EDF-lite
-        if signal_data.ndim > 1:
-            signal_data = signal_data[0]  # Take first channel
-            
-        n_samples = len(signal_data)
-        dur = n_samples / record.fs
+        Export only the first channel of the clean or noisy signal to an EDF file.
 
-        phys_min = float(np.min(signal_data))
-        phys_max = float(np.max(signal_data))
-        if np.isclose(phys_max, phys_min):
-            phys_max = phys_min + 1.0
-
-        digital_min = -32768
-        digital_max = 32767
-        
-        # Scale to 16-bit integers
-        scaled = digital_min + (signal_data - phys_min) / (phys_max - phys_min) * (digital_max - digital_min)
-        int16_data = np.round(scaled).astype(np.int16)
-
-        def ascii_pad(val: str, length: int) -> bytes:
-            return f"{val:<{length}}".encode('ascii')[:length]
-
-        # Header fields
-        h_version = ascii_pad("0", 8)
-        h_patient = ascii_pad("PatientX", 80)
-        h_record = ascii_pad("RecordX", 80)
-        h_startdate = ascii_pad("01.01.26", 8)
-        h_starttime = ascii_pad("00.00.00", 8)
-        h_bytes = ascii_pad("512", 8)  # 256 (standard) + 256 (1 signal)
-        h_reserved44 = ascii_pad("", 44)
-        h_n_records = ascii_pad("1", 8)
-        h_dur_record = ascii_pad(f"{dur:.6f}"[:8], 8)
-        h_n_signals = ascii_pad("1", 4)
-
-        # Signal-specific fields (256 bytes total)
-        s_label = ascii_pad(record.signal_type.upper(), 16)
-        s_transducer = ascii_pad("Sensor", 80)
-        s_dimension = ascii_pad("mV", 8)
-        s_phys_min = ascii_pad(f"{phys_min:.4f}"[:8], 8)
-        s_phys_max = ascii_pad(f"{phys_max:.4f}"[:8], 8)
-        s_dig_min = ascii_pad(str(digital_min), 8)
-        s_dig_max = ascii_pad(str(digital_max), 8)
-        s_prefilter = ascii_pad("None", 80)
-        s_samples = ascii_pad(str(n_samples), 8)
-        s_reserved32 = ascii_pad("", 32)
-
-        header = (
-            h_version + h_patient + h_record + h_startdate + h_starttime +
-            h_bytes + h_reserved44 + h_n_records + h_dur_record + h_n_signals +
-            s_label + s_transducer + s_dimension + s_phys_min + s_phys_max +
-            s_dig_min + s_dig_max + s_prefilter + s_samples + s_reserved32
-        )
-
-        with open(path, 'wb') as f:
-            f.write(header)
-            f.write(int16_data.tobytes())
+        Parameters
+        ----------
+        record : SignalRecord
+            The signal record object to export.
+        path : str
+            The output EDF file path.
+        use_clean : bool
+            If True, exports the clean signal. Otherwise, exports the noisy signal.
+        """
+        samples = np.atleast_2d(record.clean if use_clean else record.noisy)[0]
+        channel = _Channel('clean' if use_clean else 'noisy', '', None, samples)
+        _write_edf(path, [channel], record, 1.0, "PatientX", "RecordX")
 
     @staticmethod
     def export_wfdb(
         record: SignalRecord,
         path: str,
-        format_code: int = 16
+        format_code: int = 16,
+        include_noise: bool = True
     ) -> None:
         """
-        Export multi-channel SignalRecord to PhysioNet WFDB format (.hea & .dat files).
-        
+        Export a SignalRecord to PhysioNet WFDB format (.hea & .dat files).
+
         Supports Format 16 (16-bit 2's complement) and Format 212 (packed 12-bit).
-        
+
         Parameters
         ----------
         record : SignalRecord
@@ -576,123 +691,67 @@ class BiosignalExporter:
             The base file path without extension (e.g. "data/rec_001").
         format_code : int
             WFDB binary format code (16 or 212).
+        include_noise : bool
+            If True, the noise components are stored after the clean and noisy channels.
         """
-        if format_code not in [16, 212]:
+        if format_code not in (16, 212):
             raise ValueError("Supported WFDB formats: 16 and 212.")
-            
-        c_shape = record.clean.shape
-        n_channels = 1 if record.clean.ndim == 1 else c_shape[0]
-        n_samples = len(record.t)
-        fs = record.fs
-        
-        # Collect signals to write (clean, noisy, and noise components)
-        signals: List[Tuple[str, np.ndarray]] = []
-        for c in range(n_channels):
-            lbl = f"CLEAN_CH{c}" if record.clean.ndim > 1 else "CLEAN"
-            signals.append((lbl, record.clean[c] if record.clean.ndim > 1 else record.clean))
-        for c in range(n_channels):
-            lbl = f"NOISY_CH{c}" if record.noisy.ndim > 1 else "NOISY"
-            signals.append((lbl, record.noisy[c] if record.noisy.ndim > 1 else record.noisy))
-            
-        ns = len(signals)
-        
-        # Paths
-        base_dir = os.path.dirname(os.path.abspath(path))
-        if base_dir:
-            os.makedirs(base_dir, exist_ok=True)
-            
-        base_name = os.path.basename(path)
-        hea_path = f"{path}.hea"
-        dat_path = f"{path}.dat"
-        
-        # Scaling limits
-        # Format 16: range [-32768, 32767]
-        # Format 212: range [-2048, 2047]
-        if format_code == 16:
-            adc_min, adc_max = -32768, 32767
-            resolution = 16
-        else:
-            adc_min, adc_max = -2048, 2047
-            resolution = 12
-            
-        phys_ranges = []
-        digital_signals = []
-        gains = []
-        baselines = []
-        
-        for name, sig in signals:
-            p_min = float(np.min(sig))
-            p_max = float(np.max(sig))
-            if np.isclose(p_max, p_min):
-                p_max = p_min + 1.0
-                
-            phys_ranges.append((p_min, p_max))
-            
-            # Standard WFDB gain mapping
-            gain = (adc_max - adc_min) / (p_max - p_min)
-            baseline = int(np.round(adc_min - p_min * gain))
-            
-            gains.append(gain)
-            baselines.append(baseline)
-            
-            # Scaling
-            scaled = np.round(sig * gain + baseline)
-            digital_sig = np.clip(scaled, adc_min, adc_max).astype(np.int32)
-            digital_signals.append(digital_sig)
-            
-        # Write .dat binary file
-        with open(dat_path, 'wb') as f_bin:
-            if format_code == 16:
-                # Interleaved samples as int16
-                interleaved = np.empty(n_samples * ns, dtype=np.int16)
-                for ch in range(ns):
-                    interleaved[ch::ns] = digital_signals[ch].astype(np.int16)
-                f_bin.write(interleaved.tobytes())
-            elif format_code == 212:
-                # Format 212: 3 bytes represent two 12-bit samples (little endian packed)
-                # Channel samples are interleaved
-                interleaved = np.empty(n_samples * ns, dtype=np.int32)
-                for ch in range(ns):
-                    interleaved[ch::ns] = digital_signals[ch]
-                    
-                # We need to process pairs of samples
-                n_pairs = len(interleaved) // 2
-                packed = np.zeros(n_pairs * 3, dtype=np.uint8)
-                
-                # Unsigned offset mapping for packing bits cleanly
-                u_vals = (interleaved & 0xFFF).astype(np.uint32)
-                
-                u0 = u_vals[0::2]
-                u1 = u_vals[1::2]
-                
-                packed[0::3] = u0 & 0xFF
-                packed[1::3] = ((u0 >> 8) & 0x0F) | (((u1 >> 8) & 0x0F) << 4)
-                packed[2::3] = u1 & 0xFF
-                
-                f_bin.write(packed.tobytes())
-                
-                # Write trailing sample if odd count
-                if len(interleaved) % 2 != 0:
-                    u_last = interleaved[-1] & 0xFFF
-                    f_bin.write(bytes([u_last & 0xFF, (u_last >> 8) & 0x0F, 0]))
-                    
-        # Write .hea ascii header file
-        with open(hea_path, 'w', encoding='ascii') as f_hea:
-            f_hea.write(f"{base_name} {ns} {fs:.6f} {n_samples}\n")
-            for idx in range(ns):
-                name, _ = signals[idx]
-                gain_val = gains[idx]
-                base_val = baselines[idx]
-                f_hea.write(
-                    f"{base_name}.dat {format_code} {gain_val:.4f}(mV)/{base_val} "
-                    f"{resolution} 0 {digital_signals[idx][0]} 0 0 {name}\n"
-                )
+
+        path = _wfdb_base_path(path)
+        name = os.path.basename(path)
+        if re.search(r'\s', name):
+            raise ValueError(f"WFDB record names cannot contain spaces: '{name}'.")
+        if not re.fullmatch(r'[\w-]+', name, flags=re.ASCII):
+            warnings.warn(
+                f"The WFDB record name '{name}' has characters other than letters, digits, '_' and '-'; "
+                "other WFDB software may not open it.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+        # The most negative code means 'missing sample' and stays free
+        resolution = 16 if format_code == 16 else 12
+        code_max = 2 ** (resolution - 1) - 1
+        unit = "NU" if record.unit == "a.u." else record.unit  # Normalized units
+
+        channels = _list_channels(record, include_noise)
+        codes = np.empty((len(channels), len(record.t)), dtype=np.int32)
+        header = [f"{name} {len(channels)} {record.fs:.10g} {len(record.t)}"]
+        for i, channel in enumerate(channels):
+            valid = np.isfinite(channel.samples)
+            low, high = (np.min(channel.samples[valid]), np.max(channel.samples[valid])) if np.any(valid) else (0.0, 0.0)
+            if high - low <= 1e-9 * max(abs(low), abs(high)):
+                low, high = low - 0.5, high + 0.5  # Constant signal
+
+            # Scale with the gain as it is written, so readers get the same amplitudes
+            gain_text = f"{2 * code_max / (high - low):.10g}"
+            baseline = int(np.round(-code_max - low * float(gain_text)))
+            scaled = np.clip(np.round(np.where(valid, channel.samples, 0.0) * float(gain_text) + baseline), -code_max, code_max)
+            codes[i] = np.where(valid, scaled, -code_max - 1)
+
+            checksum = int(np.sum(codes[i], dtype=np.int64)) & 0xFFFF
+            checksum -= 0x10000 if checksum >= 0x8000 else 0
+            header.append(
+                f"{name}.dat {format_code} {gain_text}({baseline})/{unit} {resolution} 0 "
+                f"{codes[i, 0]} {checksum} 0 {channel.label}"
+            )
+
+        header.append(f"# signal_type: {record.signal_type}")
+        if record.target_snr_db is not None:
+            header.append(f"# target_snr_db: {to_serializable(record.target_snr_db)}")
+
+        _prepare_directory(path)
+        interleaved = codes.T.ravel()
+        with open(f"{path}.dat", 'wb') as f:
+            f.write(interleaved.astype('<i2').tobytes() if format_code == 16 else _pack_212(interleaved))
+        with open(f"{path}.hea", 'w', encoding='ascii', errors='replace', newline='\n') as f:
+            f.write("\n".join(header) + "\n")
 
     @staticmethod
     def export_mat(record: SignalRecord, path: str) -> None:
         """
         Export SignalRecord variables into a MATLAB Workspace struct file.
-        
+
         Parameters
         ----------
         record : SignalRecord
@@ -700,15 +759,18 @@ class BiosignalExporter:
         path : str
             MATLAB output path.
         """
-        try:
-            from scipy.io import savemat
-        except ImportError:
-            raise ImportError(
-                "scipy is required for MATLAB export. Install it with `pip install scipy`."
-            )
-            
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        
+        from scipy.io import savemat
+
+        # Component names become field names, which MATLAB restricts to letters, digits and '_'
+        fields: Dict[str, np.ndarray] = {}
+        for name, component in record.noise_components.items():
+            field = re.sub(r'\W', '_', name, flags=re.ASCII)
+            field = field if field[:1].isalpha() else f"n{field}"
+            while field in fields:
+                field += "_"
+            fields[field] = component
+
+        metadata = _metadata_dict(record)
         record_struct = {
             't': record.t,
             'clean': record.clean,
@@ -716,13 +778,16 @@ class BiosignalExporter:
             'fs': record.fs,
             'signal_type': record.signal_type,
             'snr_db': record.snr_db if record.snr_db is not None else -999.0,
-            'noise_components': record.noise_components,
-            'signal_params': json.dumps(record.signal_params),
-            'noise_params': json.dumps(record.noise_params),
-            'custom_metadata': json.dumps(record.metadata)
+            'noise_components': fields,
+            'noise_component_names': json.dumps(list(record.noise_components)),
+            'signal_params': json.dumps(metadata['signal_params']),
+            'noise_params': json.dumps(metadata['noise_params']),
+            'custom_metadata': json.dumps(metadata['metadata']),
+            'record_info': json.dumps(metadata),
         }
-        
-        savemat(path, {'record': record_struct})
+
+        _prepare_directory(path)
+        savemat(path, {'record': record_struct}, long_field_names=True)
 
     @staticmethod
     def export_json(
@@ -733,7 +798,7 @@ class BiosignalExporter:
     ) -> None:
         """
         Serialize SignalRecord values and configuration dictionaries to JSON.
-        
+
         Parameters
         ----------
         record : SignalRecord
@@ -743,204 +808,137 @@ class BiosignalExporter:
         indent : Optional[int]
             Indentation level for formatting.
         compress : bool
-            If True, saves as compressed GZIP format (.json.gz).
+            If True, saves as compressed GZIP format. Paths ending in '.gz' are always
+            compressed.
         """
-        export_dict = {
-            'signal_type': record.signal_type,
-            'fs': record.fs,
-            'snr_db': record.snr_db,
-            't': record.t.tolist(),
-            'clean': record.clean.tolist(),
-            'noisy': record.noisy.tolist(),
-            'noise_components': {k: v.tolist() for k, v in record.noise_components.items()},
-            'signal_params': record.signal_params,
-            'noise_params': record.noise_params,
-            'metadata': record.metadata
-        }
-        
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        
-        if compress:
-            with gzip.open(path, 'wt', encoding='utf-8') as f:
-                json.dump(export_dict, f, indent=indent)
-        else:
-            with open(path, 'w', encoding='utf-8') as f:
-                json.dump(export_dict, f, indent=indent)
+        path = os.fspath(path)
+        _prepare_directory(path)
+        open_file = gzip.open if compress or path.endswith('.gz') else open
+        with open_file(path, 'wt', encoding='utf-8') as f:
+            json.dump(record.to_dict(), f, indent=indent)
 
 
 class BiosignalImporter:
     """
-    Symmetrical signal importer to load back SignalRecord objects from saved formats.
+    Signal importer to load SignalRecord objects back from saved formats.
+
+    EDF, WFDB and CSV files from other sources are accepted as well. Their channels are
+    used as both the clean and the noisy signal.
     """
 
     @staticmethod
     def import_numpy(path: str) -> SignalRecord:
         """
         Import a SignalRecord from a compressed NumPy archive (.npz).
-        
+
         Parameters
         ----------
         path : str
             Path to the NumPy archive.
-            
+
         Returns
         -------
         SignalRecord
             The reconstructed SignalRecord.
         """
-        with np.load(path, allow_pickle=True) as data:
-            t = data['t']
-            clean = data['clean']
-            noisy = data['noisy']
-            meta_str = str(data['metadata_json'])
-            meta_dict = json.loads(meta_str)
-            
-            # Load other arrays as noise components
-            noise_components = {}
-            reserved_keys = ['t', 'clean', 'noisy', 'metadata_json']
-            for key in data.files:
-                if key not in reserved_keys:
-                    noise_components[key] = data[key]
-                    
-        return SignalRecord(
-            t=t,
-            clean=clean,
-            noisy=noisy,
-            fs=meta_dict['fs'],
-            signal_type=meta_dict['signal_type'],
-            snr_db=meta_dict['snr_db'],
-            noise_components=noise_components,
-            signal_params=meta_dict.get('signal_params', {}),
-            noise_params=meta_dict.get('noise_params', {}),
-            metadata=meta_dict.get('metadata', {})
+        path = os.fspath(path)
+        if not os.path.exists(path) and os.path.exists(f"{path}.npz"):
+            path = f"{path}.npz"
+
+        with np.load(path, allow_pickle=False) as data:
+            arrays = {name: data[name] for name in data.files}
+        metadata = json.loads(str(arrays.pop('metadata_json')))
+        return _record_from_arrays(
+            arrays.pop('t'), arrays.pop('clean'), arrays.pop('noisy'), arrays, metadata
         )
 
     @staticmethod
     def import_csv(path: str, delimiter: str = ",") -> SignalRecord:
         """
         Import a SignalRecord from a CSV file, parsing embedded JSON comment headers.
-        
+
+        Without such a header, the sampling rate follows from the time column (`time_s`,
+        `timestamp` or the first column). Columns that are not named like those of
+        `export_csv` are read as channels of a recorded signal.
+
         Parameters
         ----------
         path : str
             The CSV file path.
         delimiter : str
             Separator used in the CSV.
-            
+
         Returns
         -------
         SignalRecord
             The reconstructed SignalRecord.
         """
-        metadata = {}
-        header_lines = []
-        
-        # Read header lines beginning with '#'
-        with open(path, 'r', encoding='utf-8') as f:
-            for line in f:
-                if line.startswith('#'):
-                    header_lines.append(line.lstrip('#').strip())
-                else:
-                    break
-                    
-        # Parse metadata
-        for item in header_lines:
-            if "BioSignal_Simulator_Metadata_Start" in item or "BioSignal_Simulator_Metadata_End" in item:
-                continue
-            # Strip potential "Metadata:" prefix
-            if item.startswith("Metadata:"):
-                item = item[len("Metadata:"):].strip()
-            try:
-                metadata = json.loads(item)
-                break
-            except json.JSONDecodeError:
-                continue
-                
-        # Load CSV using pandas
         try:
             import pandas as pd
         except ImportError:
             raise ImportError(
                 "pandas is required for CSV import. Install it with `pip install pandas`."
             )
-            
-        # Re-read CSV skipping comment rows
-        df = pd.read_csv(path, sep=delimiter, comment='#')
-        
-        # Extract time
-        time_col = 'time_s' if 'time_s' in df.columns else df.columns[0]
-        t_raw = df[time_col].values
-        
-        # If t_raw contains strings (absolute ISO 8601 timestamps), convert back to float relative seconds
-        if len(t_raw) > 0 and isinstance(t_raw[0], str):
-            try:
-                times_parsed = pd.to_datetime(t_raw)
-                t = (times_parsed - times_parsed[0]).total_seconds().values
-            except Exception:
-                t = np.arange(len(t_raw)) / metadata.get('fs', 250.0)
+
+        # Metadata from the header lines beginning with '#'
+        metadata: Dict[str, Any] = {}
+        with open(path, 'r', encoding='utf-8') as f:
+            for line in f:
+                if not line.startswith('#'):
+                    break
+                text = line.lstrip('#').strip()
+                try:
+                    parsed = json.loads(text[len("Metadata:"):] if text.startswith("Metadata:") else text)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict):
+                    metadata = parsed
+                    break
+
+        df = pd.read_csv(path, sep=delimiter, comment='#', float_precision='round_trip')
+
+        # Time in seconds from the start; absolute timestamps are stored as text
+        time_column = next((name for name in ('time_s', 'timestamp') if name in df.columns), df.columns[0])
+        if pd.api.types.is_numeric_dtype(df[time_column]):
+            t = df[time_column].to_numpy(dtype=np.float64)
         else:
-            t = t_raw.astype(np.float64)
-        
-        # Read channels
-        clean_cols = [c for c in df.columns if c.startswith('clean')]
-        noisy_cols = [c for c in df.columns if c.startswith('noisy')]
-        
-        if len(clean_cols) == 1:
-            clean = df[clean_cols[0]].values
-            noisy = df[noisy_cols[0]].values
-        else:
-            # Multi-channel
-            # Sort by channel index
-            clean_cols_sorted = sorted(clean_cols, key=lambda x: int(x.split('_ch')[-1]) if '_ch' in x else 0)
-            noisy_cols_sorted = sorted(noisy_cols, key=lambda x: int(x.split('_ch')[-1]) if '_ch' in x else 0)
-            
-            clean = np.array([df[c].values for c in clean_cols_sorted])
-            noisy = np.array([df[c].values for c in noisy_cols_sorted])
-            
-        # Read noise components
-        noise_components = {}
-        noise_cols = [c for c in df.columns if 'noise_' in c]
-        
-        # Group multi-channel noise components
-        component_names = set()
-        for col in noise_cols:
-            # col looks like: noise_{component_name} or noise_{component_name}_ch{idx}
-            parts = col.split('noise_')[-1]
-            c_name = parts.split('_ch')[0]
-            component_names.add(c_name)
-            
-        for name in component_names:
-            matching = [c for c in noise_cols if f"noise_{name}" in c]
-            if len(matching) == 1:
-                noise_components[name] = df[matching[0]].values
-            else:
-                # Multi-channel component
-                sorted_match = sorted(matching, key=lambda x: int(x.split('_ch')[-1]) if '_ch' in x else 0)
-                noise_components[name] = np.array([df[c].values for c in sorted_match])
-                
-        return SignalRecord(
-            t=t,
-            clean=clean,
-            noisy=noisy,
-            fs=metadata.get('fs', 250.0),
-            signal_type=metadata.get('signal_type', 'unknown'),
-            snr_db=metadata.get('snr_db', None),
-            noise_components=noise_components,
-            signal_params=metadata.get('signal_params', {}),
-            noise_params=metadata.get('noise_params', {}),
-            metadata=metadata.get('metadata', {})
-        )
+            timestamps = pd.DatetimeIndex([pd.Timestamp(text) for text in df[time_column]])
+            t = np.asarray((timestamps - timestamps[0]).total_seconds(), dtype=np.float64)
+
+        if metadata.get('fs') is None:
+            spacing = (t[-1] - t[0]) / (len(t) - 1) if len(t) > 1 else 0.0
+            metadata['fs'] = float(f"{1.0 / spacing:.9g}") if spacing > 0.0 else 250.0
+
+        channels = []
+        for column in df.columns:
+            if column == time_column or not pd.api.types.is_numeric_dtype(df[column]):
+                continue
+            samples = df[column].to_numpy(dtype=np.float64)
+            match = re.fullmatch(r'(clean|noisy|noise)(?:_(.+))?', column)
+            role, rest = (match.group(1), match.group(2) or '') if match else ('recorded', '')
+            channel_number = re.search(r'(?:^|_)ch(\d+)$', rest)
+            index = None
+            # A single-channel record has a plain 'clean' column; '_ch1' then belongs to a name
+            if channel_number and 'clean' not in df.columns:
+                index = int(channel_number.group(1))
+                rest = rest[:channel_number.start()]
+            channels.append(_Channel(role, rest if role == 'noise' else '', index, samples))
+        if not channels:
+            raise ValueError(f"The file {path} has no numeric signal column.")
+
+        signals = _record_from_channels(channels, metadata['fs'], 'unknown')
+        return _record_from_arrays(t, signals.clean, signals.noisy, signals.noise_components, metadata)
 
     @staticmethod
     def import_hdf5(path: str) -> SignalRecord:
         """
         Import a SignalRecord from an HDF5 archive.
-        
+
         Parameters
         ----------
         path : str
             The HDF5 file path.
-            
+
         Returns
         -------
         SignalRecord
@@ -952,470 +950,375 @@ class BiosignalImporter:
             raise ImportError(
                 "h5py is required for HDF5 import. Install it with `pip install h5py`."
             )
-            
+
         with h5py.File(path, 'r') as f:
-            fs = f.attrs['fs']
-            signal_type = f.attrs['signal_type']
-            snr_db = f.attrs['snr_db']
-            if np.isnan(snr_db):
-                snr_db = None
-                
-            t = f['signal/t'][:]
-            clean = f['signal/clean'][:]
-            noisy = f['signal/noisy'][:]
-            
-            noise_components = {}
-            for name in f['noise']:
-                obj = f[f'noise/{name}']
-                if isinstance(obj, h5py.Dataset):
-                    noise_components[name] = obj[:]
-                else:
-                    noise_components[name] = obj['samples'][:]
-                
-            sig_params = json.loads(f['metadata/signal_params'][()]) if 'metadata/signal_params' in f else {}
-            noise_params = json.loads(f['metadata/noise_params'][()]) if 'metadata/noise_params' in f else {}
-            custom_meta = json.loads(f['metadata/custom_meta'][()]) if 'metadata/custom_meta' in f else {}
-            
-        return SignalRecord(
-            t=t,
-            clean=clean,
-            noisy=noisy,
-            fs=fs,
-            signal_type=signal_type,
-            snr_db=snr_db,
-            noise_components=noise_components,
-            signal_params=sig_params,
-            noise_params=noise_params,
-            metadata=custom_meta
-        )
+            def read_json(name: str) -> Any:
+                return json.loads(f[f'metadata/{name}'][()]) if f'metadata/{name}' in f else {}
+
+            metadata = {
+                'signal_params': read_json('signal_params'),
+                'noise_params': read_json('noise_params'),
+                'metadata': read_json('custom_meta'),
+                **read_json('record_info'),
+                'fs': float(f.attrs['fs']),
+                'signal_type': str(f.attrs['signal_type']),
+                'snr_db': None if np.isnan(f.attrs['snr_db']) else float(f.attrs['snr_db']),
+            }
+            noise_group = f['noise']
+            names = json.loads(noise_group.attrs['component_order']) if 'component_order' in noise_group.attrs else list(noise_group)
+            noise_components = {
+                name: (noise_group[name] if isinstance(noise_group[name], h5py.Dataset) else noise_group[name]['samples'])[:]
+                for name in names
+            }
+            return _record_from_arrays(
+                f['signal/t'][:], f['signal/clean'][:], f['signal/noisy'][:], noise_components, metadata
+            )
 
     @staticmethod
     def import_edf(path: str) -> SignalRecord:
         """
         Import and reconstruct a SignalRecord from a European Data Format (EDF) file.
-        
+
         Parameters
         ----------
         path : str
             The binary EDF file path.
-            
+
         Returns
         -------
         SignalRecord
-            Reconstructed SignalRecord containing parsed clean and noisy signals.
+            Reconstructed SignalRecord. Parameters of the simulation are not part of an EDF
+            file; the SNR is measured from the stored signals.
         """
         with open(path, 'rb') as f:
-            # Parse header record part 1
-            h_version = f.read(8).decode('ascii').strip()
-            h_patient = f.read(80).decode('ascii').strip()
-            h_record = f.read(80).decode('ascii').strip()
-            h_startdate = f.read(8).decode('ascii').strip()
-            h_starttime = f.read(8).decode('ascii').strip()
-            h_header_len = int(f.read(8).decode('ascii').strip())
-            h_reserved = f.read(44).decode('ascii').strip()
-            num_records = int(f.read(8).decode('ascii').strip())
-            record_dur = float(f.read(8).decode('ascii').strip())
-            ns = int(f.read(4).decode('ascii').strip())
-            
-            # Parse signal headers
-            s_labels = [f.read(16).decode('ascii').strip() for _ in range(ns)]
-            s_transducers = [f.read(80).decode('ascii').strip() for _ in range(ns)]
-            s_dimensions = [f.read(8).decode('ascii').strip() for _ in range(ns)]
-            s_phys_mins = [float(f.read(8).decode('ascii').strip()) for _ in range(ns)]
-            s_phys_maxs = [float(f.read(8).decode('ascii').strip()) for _ in range(ns)]
-            s_dig_mins = [float(f.read(8).decode('ascii').strip()) for _ in range(ns)]
-            s_dig_maxs = [float(f.read(8).decode('ascii').strip()) for _ in range(ns)]
-            s_prefilters = [f.read(80).decode('ascii').strip() for _ in range(ns)]
-            s_nsamples = [int(f.read(8).decode('ascii').strip()) for _ in range(ns)]
-            s_reserveds = [f.read(32).decode('ascii').strip() for _ in range(ns)]
-            
-            # Jump to end of header to ensure alignment
-            f.seek(h_header_len)
-            
-            # Total samples in each channel
-            total_samples = [num_records * s_nsamples[s] for s in range(ns)]
-            
-            # Pre-allocate signal buffers
-            digital_data = [np.zeros(total_samples[s], dtype=np.int16) for s in range(ns)]
-            
-            # Read records block-by-block
-            for r in range(num_records):
-                for s in range(ns):
-                    n_s_bytes = s_nsamples[s] * 2
-                    raw_block = f.read(n_s_bytes)
-                    if len(raw_block) < n_s_bytes:
-                        # File truncated, break out
-                        break
-                    block_data = np.frombuffer(raw_block, dtype=np.int16)
-                    start_idx = r * s_nsamples[s]
-                    end_idx = start_idx + len(block_data)
-                    digital_data[s][start_idx:end_idx] = block_data
-                    
-        # Convert digital data back to physical
-        physical_data = []
-        for s in range(ns):
-            dig = digital_data[s].astype(np.float64)
-            p_min, p_max = s_phys_mins[s], s_phys_maxs[s]
-            d_min, d_max = s_dig_mins[s], s_dig_maxs[s]
-            
-            phys = p_min + (dig - d_min) / (d_max - d_min) * (p_max - p_min)
-            physical_data.append(phys)
-            
-        # Reconstruct clean, noisy, and noise components
-        # Match labels
-        clean_channels = []
-        noisy_channels = []
-        noise_components = {}
-        
-        for idx, lbl in enumerate(s_labels):
-            lbl_upper = lbl.upper()
-            if "CLEAN" in lbl_upper:
-                clean_channels.append((lbl_upper, physical_data[idx]))
-            elif "NOISY" in lbl_upper:
-                noisy_channels.append((lbl_upper, physical_data[idx]))
-            elif lbl_upper.startswith("N_"):
-                # Component label format: N_GAUSSIAN or N_GAUSSIAN_CH0
-                parts = lbl_upper[2:]
-                comp_name = parts.split("_CH")[0].lower()
-                if comp_name not in noise_components:
-                    noise_components[comp_name] = []
-                noise_components[comp_name].append(physical_data[idx])
-                
-        # Stack channels
-        def stack_signals(chan_list):
-            if not chan_list:
-                return np.array([])
-            # Sort by name/index
-            chan_list_sorted = sorted(chan_list, key=lambda x: x[0])
-            arrays = [x[1] for x in chan_list_sorted]
-            stacked = np.stack(arrays)
-            return stacked[0] if len(arrays) == 1 else stacked
-            
-        clean_sig = stack_signals(clean_channels)
-        noisy_sig = stack_signals(noisy_channels)
-        
-        # Symmetrical default for legacy single-channel EDF files where labels are not labeled clean/noisy
-        if clean_sig.size == 0 and noisy_sig.size == 0 and physical_data:
-            clean_sig = physical_data[0]
-            noisy_sig = physical_data[0]
-        
-        for name in list(noise_components.keys()):
-            stacked_comp = np.stack(noise_components[name])
-            noise_components[name] = stacked_comp[0] if len(stacked_comp) == 1 else stacked_comp
-            
-        # Sampling rate is parsed from first signal samples count per record divided by record duration
-        fs = s_nsamples[0] / record_dur
-        n_pts = len(physical_data[0])
-        t = np.arange(n_pts) / fs
-        
-        # Attempt to deduce signal type from labels
-        sig_type = "unknown"
-        for lbl in s_labels:
-            lbl_low = lbl.lower()
-            for s_t in ["ecg", "eeg", "emg", "ppg", "eda", "resp"]:
-                if s_t in lbl_low:
-                    sig_type = s_t
-                    break
-                    
-        return SignalRecord(
-            t=t,
-            clean=clean_sig,
-            noisy=noisy_sig,
-            fs=fs,
-            signal_type=sig_type,
-            snr_db=None,
-            noise_components=noise_components
-        )
+            content = f.read()
+        if len(content) < 256 or content[:8].strip() != b'0':
+            raise ValueError(f"The file {path} is not an EDF file.")
+
+        position = 0
+
+        def read(width: int) -> str:
+            nonlocal position
+            position += width
+            return content[position - width:position].decode('latin-1').strip()
+
+        read(8 + 80 + 80 + 8 + 8)  # Version, patient, recording, date and time
+        header_length = int(read(8))
+        reserved = read(44)
+        n_blocks = int(read(8))
+        block_duration = float(read(8))
+        n_signals = int(read(4))
+        if len(content) < header_length:
+            raise ValueError(f"The header of the EDF file {path} is incomplete.")
+
+        labels = [read(16) for _ in range(n_signals)]
+        transducers = [read(80) for _ in range(n_signals)]
+        for _ in range(n_signals):
+            read(8)  # Physical dimension
+        physical_min = [float(read(8)) for _ in range(n_signals)]
+        physical_max = [float(read(8)) for _ in range(n_signals)]
+        digital_min = [float(read(8)) for _ in range(n_signals)]
+        digital_max = [float(read(8)) for _ in range(n_signals)]
+        for _ in range(n_signals):
+            read(80)  # Prefiltering
+        samples_per_block = [int(read(8)) for _ in range(n_signals)]
+
+        block_length = sum(samples_per_block)
+        digital = np.frombuffer(content[header_length:len(content) - (len(content) - header_length) % 2], dtype='<i2')
+        n_complete = len(digital) // max(block_length, 1)
+        if n_blocks > n_complete:
+            warnings.warn(f"The EDF file {path} is truncated: {n_complete} of {n_blocks} data records.", stacklevel=2)
+        if n_blocks < 0:
+            n_blocks = n_complete  # -1 stands for an unknown number
+        n_blocks = min(n_blocks, n_complete)
+        blocks = digital[:n_blocks * block_length].reshape(n_blocks, block_length)
+
+        # Length and exact rate, noted by the exporter of this library
+        note = re.search(r'n=(\d+) fs=(\S+)', reserved)
+
+        channels: List[_Channel] = []
+        used_labels: List[str] = []
+        reference = None
+        starts = np.concatenate(([0], np.cumsum(samples_per_block)))
+        for i, label in enumerate(labels):
+            if 'EDF ANNOTATIONS' in label.upper():
+                continue
+            reference = reference if reference is not None else i
+            if samples_per_block[i] != samples_per_block[reference]:
+                warnings.warn(f"Signal '{label}' is skipped: its sampling rate differs from '{labels[reference]}'.", stacklevel=2)
+                continue
+
+            codes = blocks[:, starts[i]:starts[i + 1]].ravel().astype(np.float64)
+            scale = (physical_max[i] - physical_min[i]) / (digital_max[i] - digital_min[i])
+            samples = physical_min[i] + (codes - digital_min[i]) * scale
+            if note:
+                samples = samples[:int(note.group(1))]
+
+            tag = re.fullmatch(r'BioSim;(clean|noisy|noise);(.*);(\d*)', transducers[i])
+            if tag:
+                role, component, index = tag.group(1), tag.group(2), int(tag.group(3)) if tag.group(3) else None
+            else:
+                role, component, index = _parse_channel_label(label)
+                component = component.lower()  # Labels of version 0.1.3 are in capitals
+            channels.append(_Channel(role, component, index, samples))
+            used_labels.append(label)
+        if not channels:
+            raise ValueError(f"The EDF file {path} contains no signal.")
+
+        fs = float(note.group(2)) if note else samples_per_block[reference] / block_duration
+        record = _record_from_channels(channels, fs, _guess_signal_type(used_labels))
+        record.snr_db = _measured_snr_db(record.clean, record.noisy)
+        return record
 
     @staticmethod
     def import_wfdb(path: str) -> SignalRecord:
         """
         Import a SignalRecord from a PhysioNet WFDB format (.hea & .dat files).
-        
+
+        Reads single-segment records in the formats 16, 32, 61, 80 and 212, e.g. those of
+        the MIT-BIH databases. Missing samples become NaN.
+
         Parameters
         ----------
         path : str
             Base file path without extension (e.g. "data/rec_001").
-            
+
         Returns
         -------
         SignalRecord
             Reconstructed SignalRecord.
         """
-        hea_path = f"{path}.hea"
-        dat_path = f"{path}.dat"
-        
-        if not os.path.exists(hea_path) or not os.path.exists(dat_path):
+        path = _wfdb_base_path(path)
+        if not os.path.exists(f"{path}.hea"):
             raise FileNotFoundError("Header (.hea) or Data (.dat) file is missing.")
-            
-        # Parse .hea file
-        with open(hea_path, 'r', encoding='ascii') as f:
-            lines = [line.strip() for line in f if line.strip() and not line.startswith('#')]
-            
-        # Parse first line: record_name ns fs n_samples [starttime] [startdate]
-        first_line_parts = lines[0].split()
-        ns = int(first_line_parts[1])
-        fs = float(first_line_parts[2])
-        n_samples = int(first_line_parts[3])
-        
-        # Parse signal channels details
-        channels_info = []
-        for idx in range(1, ns + 1):
-            parts = lines[idx].split()
-            # File format code is parts[1]
-            fmt_code = int(parts[1])
-            # Gain and baseline: e.g. 200(mV)/0 or 200/0
-            gain_baseline = parts[2]
-            if '/' in gain_baseline:
-                gain_part, base_part = gain_baseline.split('/')
-                baseline = int(base_part)
-                # Gain might have units in parenthesis
-                if '(' in gain_part:
-                    gain = float(gain_part.split('(')[0])
-                else:
-                    gain = float(gain_part)
-            else:
-                gain = float(gain_baseline)
-                baseline = 0
-                
-            resolution = int(parts[3])
-            init_val = int(parts[5])
-            lbl = parts[-1] if len(parts) >= 9 else f"CH{idx-1}"
-            
-            channels_info.append({
-                'format': fmt_code,
+
+        with open(f"{path}.hea", 'r', encoding='latin-1') as f:
+            lines = [line.strip() for line in f if line.strip()]
+        comments = [line[1:].strip() for line in lines if line.startswith('#')]
+        lines = [line for line in lines if not line.startswith('#')]
+
+        # First line: record_name n_signals fs n_samples [starttime] [startdate]
+        fields = lines[0].split()
+        if '/' in fields[0]:
+            raise NotImplementedError("Multi-segment WFDB records are not supported.")
+        n_signals = int(fields[1])
+        fs = float(re.split(r'[/(]', fields[2])[0]) if len(fields) > 2 else 250.0
+        n_samples = int(fields[3]) if len(fields) > 3 else 0
+
+        # Signal lines, grouped by the file that holds the samples
+        files: Dict[str, List[Dict[str, Any]]] = {}
+        signals = []
+        for i, line in enumerate(lines[1:n_signals + 1]):
+            fields = line.split(maxsplit=8)
+            storage = re.fullmatch(r'(\d+)(?:x(\d+))?(?::(\d+))?(?:\+(\d+))?', fields[1])
+            if not storage or int(storage.group(2) or 1) != 1 or int(storage.group(3) or 0) != 0:
+                raise NotImplementedError(f"WFDB Format {fields[1]} is not supported.")
+            gain, baseline, is_legacy = _parse_wfdb_gain(fields[2]) if len(fields) > 2 else (200.0, None, False)
+            if baseline is None:
+                baseline = int(fields[4]) if len(fields) > 4 else 0  # The ADC zero by default
+            signal = {
+                'format': int(storage.group(1)),
+                'offset': int(storage.group(4) or 0),
                 'gain': gain,
                 'baseline': baseline,
-                'label': lbl
-            })
-            
-        fmt = channels_info[0]['format']
-        
-        # Read binary file
-        with open(dat_path, 'rb') as f_bin:
-            binary_content = f_bin.read()
-            
-        digital_signals = [np.zeros(n_samples, dtype=np.int32) for _ in range(ns)]
-        
-        if fmt == 16:
-            # 16-bit signed interleaved samples
-            samples = np.frombuffer(binary_content, dtype=np.int16)
-            # Reshape
-            total_elements = n_samples * ns
-            if len(samples) < total_elements:
-                warnings.warn("WFDB binary file is truncated.")
-                n_samples_read = len(samples) // ns
-                samples = samples[:n_samples_read * ns]
-            else:
-                n_samples_read = n_samples
-                
-            for ch in range(ns):
-                digital_signals[ch][:n_samples_read] = samples[ch::ns]
-        elif fmt == 212:
-            # Packed 12-bit format.
-            # Three bytes represent two 12-bit samples.
-            bytes_array = np.frombuffer(binary_content, dtype=np.uint8)
-            n_pairs = len(bytes_array) // 3
-            
-            b0 = bytes_array[0::3].astype(np.int32)
-            b1 = bytes_array[1::3].astype(np.int32)
-            b2 = bytes_array[2::3].astype(np.int32)
-            
-            u0 = b0 | ((b1 & 0x0F) << 8)
-            u1 = b2 | (((b1 >> 4) & 0x0F) << 8)
-            
-            # Map 12-bit unsigned to signed offset (WFDB Format 212 represents signed 12-bit)
-            val0 = np.where(u0 >= 2048, u0 - 4096, u0)
-            val1 = np.where(u1 >= 2048, u1 - 4096, u1)
-            
-            # Interleave into single array
-            interleaved = np.empty(n_pairs * 2, dtype=np.int32)
-            interleaved[0::2] = val0
-            interleaved[1::2] = val1
-            
-            n_samples_read = len(interleaved) // ns
-            for ch in range(ns):
-                digital_signals[ch][:n_samples_read] = interleaved[ch:n_samples_read*ns:ns]
-        else:
-            raise NotImplementedError(f"WFDB Format {fmt} is not supported.")
-            
-        # Reconstruct physical signals
-        physical_data = []
-        for ch in range(ns):
-            info = channels_info[ch]
-            gain = info['gain']
-            baseline = info['baseline']
-            phys = (digital_signals[ch] - baseline) / gain
-            physical_data.append(phys)
-            
-        # Extract channels into SignalRecord structure
-        clean_channels = []
-        noisy_channels = []
-        noise_components = {}
-        
-        for idx, info in enumerate(channels_info):
-            lbl_upper = info['label'].upper()
-            phys = physical_data[idx]
-            
-            if "CLEAN" in lbl_upper:
-                clean_channels.append((lbl_upper, phys))
-            elif "NOISY" in lbl_upper:
-                noisy_channels.append((lbl_upper, phys))
-            elif lbl_upper.startswith("N_"):
-                parts = lbl_upper.split("N_")[-1]
-                comp_name = parts.split("_CH")[0].lower()
-                if comp_name not in noise_components:
-                    noise_components[comp_name] = []
-                noise_components[comp_name].append(phys)
-                
-        # Stack channels
-        def stack_signals(chan_list):
-            if not chan_list:
-                return np.array([])
-            chan_list_sorted = sorted(chan_list, key=lambda x: x[0])
-            arrays = [x[1] for x in chan_list_sorted]
-            stacked = np.stack(arrays)
-            return stacked[0] if len(arrays) == 1 else stacked
-            
-        clean_sig = stack_signals(clean_channels)
-        noisy_sig = stack_signals(noisy_channels)
-        
-        for name in list(noise_components.keys()):
-            stacked_comp = np.stack(noise_components[name])
-            noise_components[name] = stacked_comp[0] if len(stacked_comp) == 1 else stacked_comp
-            
-        t = np.arange(n_samples) / fs
-        
-        sig_type = "unknown"
-        for info in channels_info:
-            lbl_low = info['label'].lower()
-            for s_t in ["ecg", "eeg", "emg", "ppg", "eda", "resp"]:
-                if s_t in lbl_low:
-                    sig_type = s_t
-                    break
-                    
-        return SignalRecord(
-            t=t,
-            clean=clean_sig,
-            noisy=noisy_sig,
-            fs=fs,
-            signal_type=sig_type,
-            snr_db=None,
-            noise_components=noise_components
+                'is_legacy': is_legacy,
+                'label': fields[8].strip() if len(fields) > 8 else f"CH{i}",
+            }
+            signals.append(signal)
+            files.setdefault(fields[0], []).append(signal)
+
+        for file_name, members in files.items():
+            sample_path = os.path.join(os.path.dirname(path), file_name)
+            if not os.path.exists(sample_path):
+                sample_path = f"{path}.dat"  # The record was renamed
+            if not os.path.exists(sample_path):
+                raise FileNotFoundError("Header (.hea) or Data (.dat) file is missing.")
+            storage_format = members[0]['format']
+            if storage_format not in _WFDB_FORMATS:
+                raise NotImplementedError(f"WFDB Format {storage_format} is not supported.")
+
+            decode, missing_code = _WFDB_FORMATS[storage_format]
+            with open(sample_path, 'rb') as f:
+                f.seek(members[0]['offset'])
+                codes = decode(f.read())
+            n_frames = len(codes) // len(members)
+            if n_samples and n_frames < n_samples:
+                warnings.warn(f"WFDB binary file is truncated: {n_frames} of {n_samples} samples.", stacklevel=2)
+            n_frames = min(n_frames, n_samples) if n_samples else n_frames
+            codes = codes[:n_frames * len(members)].reshape(n_frames, len(members))
+            for column, signal in zip(codes.T, members):
+                samples = (column - signal['baseline']) / signal['gain']
+                if not signal['is_legacy']:
+                    samples = np.where(column == missing_code, np.nan, samples)
+                signal['samples'] = samples
+
+        shortest = min(len(signal['samples']) for signal in signals)
+        channels = [
+            _Channel(*_parse_channel_label(signal['label']), signal['samples'][:shortest]) for signal in signals
+        ]
+        noted_type = next((text.split(':', 1)[1].strip() for text in comments if text.startswith('signal_type:')), None)
+        record = _record_from_channels(
+            channels, fs, noted_type or _guess_signal_type([signal['label'] for signal in signals])
         )
+        record.snr_db = _measured_snr_db(record.clean, record.noisy)
+        return record
 
     @staticmethod
     def import_mat(path: str) -> SignalRecord:
         """
         Import a SignalRecord from a MATLAB Workspace workspace struct file (.mat).
-        
+
         Parameters
         ----------
         path : str
             MATLAB file path.
-            
+
         Returns
         -------
         SignalRecord
             Reconstructed SignalRecord.
         """
-        try:
-            from scipy.io import loadmat
-        except ImportError:
-            raise ImportError(
-                "scipy is required for MATLAB import. Install it with `pip install scipy`."
-            )
-            
-        mat_data = loadmat(path)
-        if 'record' not in mat_data:
+        from scipy.io import loadmat
+
+        content = loadmat(path)
+        if 'record' not in content:
             raise KeyError("MATLAB workspace file does not contain 'record' structure.")
-            
-        rec_struct = mat_data['record'][0, 0]
-        
-        t = rec_struct['t'].squeeze()
-        clean = rec_struct['clean']
-        noisy = rec_struct['noisy']
-        
-        # Ensure dimensions match
-        if clean.ndim == 2 and clean.shape[1] == len(t) and clean.shape[0] != len(t):
-            pass  # correctly shaped
-        elif clean.ndim == 2 and clean.shape[0] == len(t):
-            clean = clean.T
-            noisy = noisy.T
-            
-        fs = float(rec_struct['fs'][0, 0])
-        signal_type = str(rec_struct['signal_type'][0])
-        snr_db_val = float(rec_struct['snr_db'][0, 0])
-        snr_db = None if snr_db_val == -999.0 else snr_db_val
-        
-        # Extract noise components
-        noise_components = {}
-        comp_struct = rec_struct['noise_components'][0, 0]
-        for field in comp_struct.dtype.names:
-            arr = comp_struct[field]
-            if arr.ndim == 2 and arr.shape[0] == len(t):
-                arr = arr.T
-            noise_components[field] = arr.squeeze()
-            
-        # Parse params
-        sig_params = json.loads(str(rec_struct['signal_params'][0])) if 'signal_params' in rec_struct.dtype.names else {}
-        noise_params = json.loads(str(rec_struct['noise_params'][0])) if 'noise_params' in rec_struct.dtype.names else {}
-        custom_meta = json.loads(str(rec_struct['custom_metadata'][0])) if 'custom_metadata' in rec_struct.dtype.names else {}
-        
-        return SignalRecord(
-            t=t,
-            clean=clean,
-            noisy=noisy,
-            fs=fs,
-            signal_type=signal_type,
-            snr_db=snr_db,
-            noise_components=noise_components,
-            signal_params=sig_params,
-            noise_params=noise_params,
-            metadata=custom_meta
+        struct = content['record'][0, 0]
+        names = struct.dtype.names
+
+        def read_json(name: str, default: Any) -> Any:
+            return json.loads(str(struct[name][0])) if name in names and struct[name].size else default
+
+        t = struct['t'].ravel()
+
+        def read_array(values: np.ndarray) -> np.ndarray:
+            """Channels in rows; MATLAB users often store them in columns."""
+            if values.shape[-1] != len(t) and values.shape[0] == len(t):
+                values = values.T
+            return values[0] if len(values) == 1 else values
+
+        snr_db = float(struct['snr_db'][0, 0])
+        metadata = {
+            'signal_params': read_json('signal_params', {}),
+            'noise_params': read_json('noise_params', {}),
+            'metadata': read_json('custom_metadata', {}),
+            **read_json('record_info', {}),
+            'fs': float(struct['fs'][0, 0]),
+            'signal_type': str(struct['signal_type'][0]),
+            'snr_db': None if snr_db == -999.0 else snr_db,
+        }
+
+        # An empty struct has no fields at all
+        components = struct['noise_components']
+        fields = (components.dtype.names or ()) if components.size else ()
+        original_names = read_json('noise_component_names', list(fields))
+        return _record_from_arrays(
+            t,
+            read_array(struct['clean']),
+            read_array(struct['noisy']),
+            {name: read_array(components[0, 0][field]) for name, field in zip(original_names, fields)},
+            metadata
         )
 
     @staticmethod
     def import_json(path: str, compressed: bool = False) -> SignalRecord:
         """
         Import and reconstruct a SignalRecord from a JSON file.
-        
+
         Parameters
         ----------
         path : str
             JSON target path.
         compressed : bool
-            If True, reads from gzip format (.json.gz).
-            
+            Not needed any more: gzip files are recognised by their content.
+
         Returns
         -------
         SignalRecord
             Reconstructed SignalRecord.
         """
-        if compressed or path.endswith('.gz'):
-            with gzip.open(path, 'rt', encoding='utf-8') as f:
-                data = json.load(f)
-        else:
-            with open(path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                
-        t = np.array(data['t'])
-        clean = np.array(data['clean'])
-        noisy = np.array(data['noisy'])
-        
-        noise_components = {}
-        for k, v in data.get('noise_components', {}).items():
-            noise_components[k] = np.array(v)
-            
-        return SignalRecord(
-            t=t,
-            clean=clean,
-            noisy=noisy,
-            fs=data['fs'],
-            signal_type=data['signal_type'],
-            snr_db=data['snr_db'],
-            noise_components=noise_components,
-            signal_params=data.get('signal_params', {}),
-            noise_params=data.get('noise_params', {}),
-            metadata=data.get('metadata', {})
-        )
+        with open(path, 'rb') as f:
+            content = f.read()
+        if content[:2] == b'\x1f\x8b':
+            content = gzip.decompress(content)
+        return SignalRecord.from_dict(json.loads(content.decode('utf-8')))
+
+
+# =====================================================================
+# Format selection by file extension
+# =====================================================================
+
+_WRITERS: Dict[str, Callable[..., None]] = {
+    '.npz': BiosignalExporter.export_numpy,
+    '.csv': BiosignalExporter.export_csv,
+    '.h5': BiosignalExporter.export_hdf5,
+    '.hdf5': BiosignalExporter.export_hdf5,
+    '.edf': BiosignalExporter.export_edf,
+    '.mat': BiosignalExporter.export_mat,
+    '.json': BiosignalExporter.export_json,
+    '.json.gz': BiosignalExporter.export_json,
+    '.hea': BiosignalExporter.export_wfdb,
+    '.dat': BiosignalExporter.export_wfdb,
+}
+_READERS: Dict[str, Callable[..., SignalRecord]] = {
+    '.npz': BiosignalImporter.import_numpy,
+    '.csv': BiosignalImporter.import_csv,
+    '.h5': BiosignalImporter.import_hdf5,
+    '.hdf5': BiosignalImporter.import_hdf5,
+    '.edf': BiosignalImporter.import_edf,
+    '.mat': BiosignalImporter.import_mat,
+    '.json': BiosignalImporter.import_json,
+    '.json.gz': BiosignalImporter.import_json,
+    '.hea': BiosignalImporter.import_wfdb,
+    '.dat': BiosignalImporter.import_wfdb,
+}
+
+#: File extensions understood by `save_record` and `load_record`
+SUPPORTED_EXTENSIONS = tuple(_WRITERS)
+
+
+def _select_by_extension(path: str, table: Dict[str, Callable[..., Any]]) -> Callable[..., Any]:
+    """Look up the function for a file name."""
+    name = os.fspath(path).lower()
+    for extension in sorted(table, key=len, reverse=True):
+        if name.endswith(extension):
+            return table[extension]
+    raise ValueError(
+        f"Cannot tell the file format of '{path}'. Supported extensions: {', '.join(SUPPORTED_EXTENSIONS)}."
+    )
+
+
+def save_record(record: SignalRecord, path: str, **options: Any) -> None:
+    """
+    Write a record in the format given by the file extension.
+
+    Parameters
+    ----------
+    record : SignalRecord
+        Record to write.
+    path : str
+        Target path ending in one of `SUPPORTED_EXTENSIONS`. '.hea' or '.dat' writes both
+        files of a WFDB record.
+    **options :
+        Passed on to the exporter, e.g. `format_code=212` for WFDB.
+    """
+    _select_by_extension(path, _WRITERS)(record, path, **options)
+
+
+def load_record(path: str, **options: Any) -> SignalRecord:
+    """
+    Read a record in the format given by the file extension.
+
+    Parameters
+    ----------
+    path : str
+        Source path ending in one of `SUPPORTED_EXTENSIONS`.
+    **options :
+        Passed on to the importer, e.g. `delimiter=';'` for CSV.
+
+    Returns
+    -------
+    SignalRecord
+        The loaded record.
+    """
+    return _select_by_extension(path, _READERS)(path, **options)
