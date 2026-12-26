@@ -12,11 +12,11 @@ Every module was reviewed and compared with its documentation, with reference im
 
 If you used one of these features, repeat the analysis with version 0.2.0:
 
-- `PowerlineNoise`: in records of up to 10 s the interference was not at 50 or 60 Hz but wandered to much lower frequencies. The SNR was correct.
-- `MotionArtifact`: a filter transient at the start held most of the power, so the rest of the record was much cleaner than the SNR suggested. `BaselineWander`, the slow EEG bands, the tonic level of EDA and the phase of the breathing had weaker transients of the same kind.
+- `PowerlineNoise`: in short records the interference was not at 50 or 60 Hz but at another frequency that changed with the seed, typically 27 Hz too low or too high in records of 10 s and 2 Hz in records of 20 s. The SNR was correct.
+- `MotionArtifact`: a filter transient in the first 2 s held most of the power (86% in records of 10 s), so the rest of the record was much cleaner than the SNR suggested. The slow EEG bands, the tonic level of EDA and the phase of the breathing had weaker transients of the same kind, and the breathing component of `BaselineWander` hardly varied in rate and depth.
 - Precordial ECG leads (V1–V6): the projection matrix did not match the published one. Lead II is unchanged for normal rhythms with the default QRS width.
 - Time-varying SNR targets with more than one channel: the achieved SNR was wrong, e.g. 0 dB instead of 20 dB.
-- EEG at sampling rates of 1 kHz and more contained only NaN.
+- EEG at sampling rates of 500 Hz and more: the first and the last second were up to five times too strong, and longer records or higher rates contained only NaN (e.g. 10 s at 1 kHz).
 - WFDB files could not be read correctly by other software.
 
 ### Changed
@@ -47,7 +47,7 @@ If you used one of these features, repeat the analysis with version 0.2.0:
 
 **Core**
 
-- Narrow and low-frequency filters diverged at sampling rates above 1–2 kHz; all filters use second-order sections now.
+- Narrow and low-frequency filters became inaccurate and then diverged at high sampling rates, from 500 Hz in the EEG generator; all filters use second-order sections now.
 - Band powers depended on the sampling rate: narrow bands vanished between the bins of the spectrum above 500 Hz, and strong rhythms leaked into neighbouring bands.
 - NaN, infinite and non-numeric settings are rejected with a clear message.
 - The cubic-spline baseline removal did not follow the baseline, and the double-median filter bent it at the ends of the record.
