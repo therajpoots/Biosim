@@ -52,17 +52,14 @@ References
 
 from __future__ import annotations
 
-import warnings
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 from scipy import signal as sp_signal
-from scipy.interpolate import interp1d
 
 from biosignal_simulator.core.base import BaseSignal
 from biosignal_simulator.core.config import PPGConfig
-from biosignal_simulator.core.math_utils import normalize_to_rms
+from biosignal_simulator.core.math_utils import normalize_to_rms, zero_phase_sosfilt
 from biosignal_simulator.utils.validation import validate_config
 
 
@@ -336,12 +333,17 @@ def compute_ppg_features(ppg: np.ndarray, fs: float) -> Dict[str, float]:
         - 'trough_amplitude': Mean diastolic trough amplitude
         - 'pulse_amplitude': Mean (peak - trough)
         - 'mean_hr_bpm': Estimated heart rate (bpm)
-        - 'perfusion_index': Peak amplitude / mean amplitude (%)
+        - 'perfusion_index': Pulse amplitude / mean absolute value (%). The simulated PPG
+          has no DC level, so this is not the AC/DC perfusion index of a pulse oximeter.
         - 'spectral_entropy': Entropy of normalized PSD
         - 'pth_ratio': Peak-to-trough ratio
     """
-    # Find peaks (systolic peaks)
-    min_dist = int(0.4 * fs)  # Minimum 400 ms between peaks
+    # Find one systolic peak per beat: peaks must be at least 40 % of the dominant pulse
+    # period apart, which skips the diastolic wave at any heart rate
+    f, psd = sp_signal.welch(ppg, fs=fs, nperseg=min(len(ppg), max(8, int(8.0 * fs))))
+    pulse_band = (f >= 0.5) & (f <= 4.0)
+    pulse_rate_hz = f[pulse_band][np.argmax(psd[pulse_band])] if np.any(pulse_band) else 1.0
+    min_dist = max(1, int(0.4 * fs / pulse_rate_hz))
     ppg_norm = ppg / (np.max(np.abs(ppg)) + 1e-12)
 
     peaks_idx, _ = sp_signal.find_peaks(ppg_norm, distance=min_dist, prominence=0.2)
@@ -371,8 +373,7 @@ def compute_ppg_features(ppg: np.ndarray, fs: float) -> Dict[str, float]:
     pi = (pulse_amp / max(mean_abs_amp, 1e-12)) * 100.0
 
     # Spectral entropy
-    nperseg = min(256, len(ppg) // 4)
-    _, psd = sp_signal.welch(ppg, fs=fs, nperseg=nperseg)
+    _, psd = sp_signal.welch(ppg, fs=fs, nperseg=min(256, max(8, len(ppg) // 4), len(ppg)))
     psd_norm = psd / (np.sum(psd) + 1e-12)
     psd_norm = psd_norm[psd_norm > 0]
     spectral_entropy = float(-np.sum(psd_norm * np.log2(psd_norm)))
@@ -446,213 +447,127 @@ class PPGGenerator(BaseSignal):
         Returns
         -------
         np.ndarray
-            PPG signal of shape (n_samples,), normalized to unit RMS.
+            PPG signal of shape (n_samples,), normalized to unit RMS. With `derivative` set
+            in the configuration, its first or second derivative, also at unit RMS.
 
         Notes
         -----
         Generation pipeline:
-        1. Generate RR intervals with HRV (lognormal distribution)
+        1. Generate RR intervals with HRV (lognormal distribution, gamma for AFib)
         2. Compute beat onset times
-        3. For each sample, compute PPG value from the template of its containing beat
+        3. Render the waveform template of every beat, including the stiffness effects
         4. Apply respiratory amplitude modulation
         5. Apply baseline wander (respiratory drift)
-        6. Apply stiffness effects if configured
-        7. Normalize to unit RMS
+        6. Normalize to unit RMS
+        7. Differentiate if requested
         """
-        t = self.t
-        fs = self.fs
-        n_samples = self.n_samples
-        config = self.config
+        self._pulse_wave = self._synthesize_pulse_wave()
 
-        hr = config.heart_rate
-        rr_mean = 60.0 / hr
-
-        # HRV parameters
-        hrv_cv = 0.04  # Coefficient of variation for normal HRV
-        sigma_ln = np.sqrt(np.log(1.0 + hrv_cv ** 2))
-        mu_ln = np.log(rr_mean) - 0.5 * sigma_ln ** 2
-
-        # Generate enough beats to cover the duration
-        n_beats = int(self.duration_s / rr_mean) + 15
-
-        # Rhythm-dependent RR generation
-        if hasattr(config, 'rhythm') and config.rhythm == 'afib':
-            # AFib: gamma-distributed RR intervals (highly irregular)
-            k_shape = 2.0
-            rr_intervals = self.rng.gamma(shape=k_shape, scale=rr_mean / k_shape, size=n_beats)
-            rr_intervals = np.clip(rr_intervals, 0.3, 2.5)
-        else:
-            # Normal HRV: lognormal RR
-            rr_intervals = self.rng.lognormal(mean=mu_ln, sigma=sigma_ln, size=n_beats)
-            rr_intervals = np.clip(rr_intervals, 0.35, 2.0)
-
-        # Beat onset times
-        beat_onsets = np.concatenate([[0.0], np.cumsum(rr_intervals[:-1])])
-
-        # Respiratory modulation parameters
-        m_resp = config.resp_modulation
-        f_resp = config.resp_rate
-        resp_phase = 2.0 * np.pi * f_resp * t
-        resp_envelope = 1.0 + m_resp * np.sin(resp_phase)
-        resp_drift = 0.08 * m_resp * np.sin(resp_phase + np.pi * 0.5)  # Phase-shifted drift
-
-        # Arterial stiffness factor (0=young, 1=elderly)
-        stiffness = getattr(config, 'stiffness_factor', 0.0)
-
-        # Build PPG sample-by-sample
-        ppg_raw = np.zeros(n_samples)
-        beat_idx_arr = np.searchsorted(beat_onsets, t) - 1
-        beat_idx_arr = np.clip(beat_idx_arr, 0, len(beat_onsets) - 2)
-
-        for sample_i in range(n_samples):
-            bi = beat_idx_arr[sample_i]
-            t_start = beat_onsets[bi]
-            t_end = beat_onsets[bi + 1] if bi + 1 < len(beat_onsets) else t_start + rr_mean
-            T_beat = max(t_end - t_start, 0.3)
-            t_local_i = t[sample_i] - t_start
-            if t_local_i < 0 or t_local_i > T_beat:
-                continue
-
-            # Build a single-sample local window (compute at sample level)
-            t_local_arr = np.array([t_local_i])
-            amp_scale = float(resp_envelope[sample_i])
-            ppg_raw[sample_i] = compute_beat_ppg_waveform(
-                t_local=t_local_arr,
-                rr_interval=T_beat,
-                config=config,
-                amplitude_scale=amp_scale,
-                stiffness_factor=stiffness,
-            )[0]
-
-        # Add respiratory baseline drift
-        ppg_signal = ppg_raw + resp_drift
-
-        # Center and normalize
-        ppg_signal -= np.mean(ppg_signal)
-        ppg_signal = normalize_to_rms(ppg_signal, 1.0)
-
-        # Apply derivative if specified
-        derivative = getattr(config, 'derivative', 'none')
-        if derivative is not None:
-            deriv_str = str(derivative).lower().strip()
-            if deriv_str in ('first', 'vpg'):
-                ppg_signal = compute_vpg(ppg_signal, fs)
-                ppg_signal = normalize_to_rms(ppg_signal, 1.0)
-            elif deriv_str in ('second', 'apg'):
-                ppg_signal = compute_apg(ppg_signal, fs)
-                ppg_signal = normalize_to_rms(ppg_signal, 1.0)
-
-        return ppg_signal
+        derivative = str(self.config.derivative or 'none').lower().strip()
+        if derivative in ('first', 'vpg'):
+            return normalize_to_rms(compute_vpg(self._pulse_wave, self.fs), 1.0)
+        if derivative in ('second', 'apg'):
+            return normalize_to_rms(compute_apg(self._pulse_wave, self.fs), 1.0)
+        return self._pulse_wave.copy()
 
     def generate_fast(self) -> np.ndarray:
         """
-        Generate PPG signal using vectorized beat rendering (faster than sample loop).
+        Same as `generate()`, which renders whole beats at once since version 0.2.0.
 
-        Renders full beats as waveform arrays and stitches them together.
-        Less accurate than per-sample generation for non-uniform RR intervals,
-        but significantly faster.
-
-        Returns
-        -------
-        np.ndarray
-            PPG signal.
+        Kept for code written against earlier versions, where `generate()` worked sample
+        by sample.
         """
-        t = self.t
-        n_samples = self.n_samples
-        config = self.config
+        return self.generate()
 
-        hr = config.heart_rate
-        rr_mean = 60.0 / hr
+    def _draw_rr_intervals(self, size: int) -> np.ndarray:
+        """Draw beat-to-beat intervals in seconds for the configured rhythm."""
+        rr_mean = 60.0 / self.config.heart_rate
+        if str(self.config.rhythm).lower().strip() == 'afib':
+            # AFib: gamma-distributed RR intervals (highly irregular)
+            k_shape = 2.0
+            rr_intervals = self.rng.gamma(shape=k_shape, scale=rr_mean / k_shape, size=size)
+            return np.clip(rr_intervals, min(0.3, 0.6 * rr_mean), max(2.5, 2.0 * rr_mean))
 
+        # Normal HRV: lognormal RR with a coefficient of variation of 4 %
         hrv_cv = 0.04
         sigma_ln = np.sqrt(np.log(1.0 + hrv_cv ** 2))
         mu_ln = np.log(rr_mean) - 0.5 * sigma_ln ** 2
+        rr_intervals = self.rng.lognormal(mean=mu_ln, sigma=sigma_ln, size=size)
+        return np.clip(rr_intervals, min(0.35, 0.7 * rr_mean), max(2.0, 1.3 * rr_mean))
 
-        n_beats = int(self.duration_s / rr_mean) + 10
-        rr_intervals = self.rng.lognormal(mean=mu_ln, sigma=sigma_ln, size=n_beats)
-        rr_intervals = np.clip(rr_intervals, 0.35, 2.0)
+    def _synthesize_pulse_wave(self) -> np.ndarray:
+        """Render the pulse wave (before any derivative), centred and at unit RMS."""
+        config = self.config
+        t = self.t
+        n_samples = self.n_samples
 
-        beat_onsets = np.cumsum(np.concatenate([[0.0], rr_intervals]))
-        beat_onsets = beat_onsets[beat_onsets < self.duration_s + 1.0]
+        # Beat onset times, with enough beats to cover the duration
+        n_beats = int(self.duration_s * config.heart_rate / 60.0) + 15
+        rr_intervals = self._draw_rr_intervals(n_beats)
+        while np.sum(rr_intervals[:-1]) < self.duration_s:
+            rr_intervals = np.append(rr_intervals, self._draw_rr_intervals(n_beats))
+        beat_onsets = np.concatenate([[0.0], np.cumsum(rr_intervals[:-1])])
 
+        # Render beat by beat
         ppg_raw = np.zeros(n_samples)
-        fs = self.fs
-        stiffness = getattr(config, 'stiffness_factor', 0.0)
-
-        for bi, t_start in enumerate(beat_onsets[:-1]):
-            t_end = beat_onsets[bi + 1]
-            T_beat = max(t_end - t_start, 0.3)
-
-            start_idx = max(0, int(t_start * fs))
-            end_idx = min(n_samples, int(t_end * fs) + 1)
-            if start_idx >= end_idx:
-                continue
-
-            t_local = t[start_idx:end_idx] - t_start
-            beat_wave = compute_beat_ppg_waveform(
-                t_local=t_local,
-                rr_interval=T_beat,
+        first_samples = np.searchsorted(t, beat_onsets)
+        for beat, start_idx in enumerate(first_samples[:-1]):
+            if start_idx >= n_samples:
+                break
+            end_idx = first_samples[beat + 1]
+            ppg_raw[start_idx:end_idx] = compute_beat_ppg_waveform(
+                t_local=t[start_idx:end_idx] - beat_onsets[beat],
+                rr_interval=rr_intervals[beat],
                 config=config,
-                amplitude_scale=1.0,
-                stiffness_factor=stiffness,
+                stiffness_factor=config.stiffness_factor,
             )
-            ppg_raw[start_idx:end_idx] += beat_wave
 
-        # Respiratory modulation
+        # Respiratory modulation of the amplitude and phase-shifted baseline drift
         m_resp = config.resp_modulation
-        f_resp = config.resp_rate
-        resp_envelope = 1.0 + m_resp * np.sin(2.0 * np.pi * f_resp * t)
-        resp_drift = 0.08 * m_resp * np.sin(2.0 * np.pi * f_resp * t + np.pi * 0.5)
+        resp_phase = 2.0 * np.pi * config.resp_rate * t
+        ppg_raw *= 1.0 + m_resp * np.sin(resp_phase)
+        ppg_raw += 0.08 * m_resp * np.sin(resp_phase + np.pi * 0.5)
 
-        ppg_signal = ppg_raw * resp_envelope + resp_drift
-        ppg_signal -= np.mean(ppg_signal)
-        ppg_signal = normalize_to_rms(ppg_signal, 1.0)
+        # Center and normalize
+        return normalize_to_rms(ppg_raw - np.mean(ppg_raw), 1.0)
 
-        # Apply derivative if specified
-        derivative = getattr(config, 'derivative', 'none')
-        if derivative is not None:
-            deriv_str = str(derivative).lower().strip()
-            if deriv_str in ('first', 'vpg'):
-                ppg_signal = compute_vpg(ppg_signal, fs)
-                ppg_signal = normalize_to_rms(ppg_signal, 1.0)
-            elif deriv_str in ('second', 'apg'):
-                ppg_signal = compute_apg(ppg_signal, fs)
-                ppg_signal = normalize_to_rms(ppg_signal, 1.0)
-
-        return ppg_signal
+    def _current_pulse_wave(self) -> np.ndarray:
+        """Pulse wave behind the current realisation, without the configured derivative."""
+        self.generate_cached()
+        return self._pulse_wave
 
     def get_vpg(self) -> np.ndarray:
         """
-        Get the Velocity Plethysmogram (first derivative).
+        Get the Velocity Plethysmogram (first derivative) of the current realisation.
 
         Returns
         -------
         np.ndarray
             VPG signal.
         """
-        return compute_vpg(self.generate(), self.fs)
+        return compute_vpg(self._current_pulse_wave(), self.fs)
 
     def get_apg(self) -> np.ndarray:
         """
-        Get the Acceleration Plethysmogram (second derivative).
+        Get the Acceleration Plethysmogram (second derivative) of the current realisation.
 
         Returns
         -------
         np.ndarray
             APG signal.
         """
-        return compute_apg(self.generate(), self.fs)
+        return compute_apg(self._current_pulse_wave(), self.fs)
 
     def compute_features(self) -> Dict[str, float]:
         """
-        Generate signal and compute PPG features.
+        Compute the PPG features of the current realisation.
 
         Returns
         -------
         Dict[str, float]
             PPG feature dictionary.
         """
-        return compute_ppg_features(self.generate_fast(), self.fs)
+        return compute_ppg_features(self._current_pulse_wave(), self.fs)
 
     def summary(self) -> Dict[str, Any]:
         """
@@ -669,6 +584,9 @@ class PPGGenerator(BaseSignal):
             "resp_modulation": self.config.resp_modulation,
             "systolic_fraction": self.config.systolic_fraction,
             "dicrotic_fraction": self.config.dicrotic_fraction,
+            "rhythm": self.config.rhythm,
+            "stiffness_factor": self.config.stiffness_factor,
+            "derivative": self.config.derivative,
             "fs_hz": self.fs,
             "duration_s": self.duration_s,
             "n_samples": self.n_samples,
@@ -798,8 +716,8 @@ def extract_respiratory_rate_from_ppg(ppg: np.ndarray, fs: float) -> float:
     # Smooth the envelope
     nyq = 0.5 * fs
     fc = min(0.5 / nyq, 0.95)  # 0.5 Hz lowpass to isolate respiratory freq
-    b, a = sp_signal.butter(2, fc, btype="lowpass")
-    smooth_env = sp_signal.filtfilt(b, a, envelope)
+    sos = sp_signal.butter(2, fc, btype="lowpass", output="sos")
+    smooth_env = zero_phase_sosfilt(sos, envelope)
 
     # Find dominant frequency via FFT
     n = len(smooth_env)

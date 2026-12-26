@@ -44,17 +44,15 @@ References
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy import signal as sp_signal
-from scipy.interpolate import interp1d
 
 from biosignal_simulator.core.base import BaseSignal
 from biosignal_simulator.core.config import EEGConfig
-from biosignal_simulator.core.math_utils import normalize_to_rms, spectral_shape
+from biosignal_simulator.core.math_utils import filter_white_noise, normalize_to_rms, spectral_shape
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -108,7 +106,8 @@ class EEGState(str, Enum):
     TONIC_CLONIC    = "tonic_clonic"
     ABSENCE         = "absence"
     FOCAL_SEIZURE   = "focal_seizure"
-    EPIFOARM_SPIKES = "epileptiform_spikes"
+    EPILEPTIFORM_SPIKES = "epileptiform_spikes"
+    EPIFOARM_SPIKES = "epileptiform_spikes"  # Misspelled name of earlier versions, kept as an alias
     ANESTHESIA      = "anesthesia"
     BURST_SUPPRESS  = "burst_suppression"
 
@@ -309,61 +308,44 @@ def synthesize_band(
     Returns
     -------
     np.ndarray
-        Band-filtered noise of shape (n_channels, n_samples).
+        Band-filtered noise of shape (n_channels, n_samples). It is all zero for a band
+        that lies above the Nyquist frequency.
+
+    Raises
+    ------
+    ValueError
+        If the band name is unknown.
     """
+    if band != "1f" and band not in BAND_RANGES:
+        raise ValueError(f"Unknown EEG band '{band}'. Use one of {sorted(BAND_RANGES)} or '1f'.")
+
     raw_noise = rng.normal(0.0, 1.0, size=(n_channels, n_samples))
-    filtered = np.zeros_like(raw_noise)
 
     if band == "1f":
         # Pink noise via spectral shaping
         shaper = spectral_shape(n_samples, fs, exponent=1.0)
-        for c in range(n_channels):
-            w_dft = np.fft.rfft(raw_noise[c])
-            x_dft = w_dft * shaper
-            filtered[c] = np.fft.irfft(x_dft, n=n_samples)
+        return np.fft.irfft(np.fft.rfft(raw_noise, axis=-1) * shaper, n=n_samples, axis=-1)
 
-    elif band == "infraslow":
-        nyq = 0.5 * fs
-        low, high = 0.01, 0.5
-        if high >= nyq:
-            high = nyq * 0.9
-        if low < high:
-            b, a = sp_signal.butter(2, [low / nyq, high / nyq], btype="bandpass")
-            for c in range(n_channels):
-                filtered[c] = sp_signal.filtfilt(b, a, raw_noise[c])
-
+    nyq = 0.5 * fs
+    low, high = BAND_RANGES[band]
+    order = 4
+    if band == "infraslow":
+        order = 2
     elif band == "high_gamma":
-        nyq = 0.5 * fs
-        low = 80.0
-        high = min(high_gamma_cutoff, nyq * 0.95)
-        if low < nyq and low < high:
-            b, a = sp_signal.butter(4, [low / nyq, high / nyq], btype="bandpass")
-            for c in range(n_channels):
-                filtered[c] = sp_signal.filtfilt(b, a, raw_noise[c])
-
-    else:
-        nyq = 0.5 * fs
-        brange = BAND_RANGES.get(band, (0.5, 4.0))
-        low, high = brange
-
+        high = high_gamma_cutoff
+    elif band == "alpha":
         # Alpha band uses user-specified peak ± bandwidth
-        if band == "alpha":
-            bw = 2.0  # Half-bandwidth in Hz
-            low = max(0.5, alpha_peak_hz - bw)
-            high = min(nyq * 0.95, alpha_peak_hz + bw)
-            order = 6
-        else:
-            order = 4
+        bw = 2.0  # Half-bandwidth in Hz
+        low = max(0.5, alpha_peak_hz - bw)
+        high = alpha_peak_hz + bw
+        order = 6
 
-        high = min(high, nyq * 0.95)
-        if low >= nyq or low >= high:
-            return filtered
+    high = min(high, nyq * 0.95)
+    if low >= high:
+        return np.zeros_like(raw_noise)
 
-        b, a = sp_signal.butter(order, [low / nyq, high / nyq], btype="bandpass")
-        for c in range(n_channels):
-            filtered[c] = sp_signal.filtfilt(b, a, raw_noise[c])
-
-    return filtered
+    sos = sp_signal.butter(order, [low / nyq, high / nyq], btype="bandpass", output="sos")
+    return filter_white_noise(sos, raw_noise)
 
 
 def compute_band_power_spectrum(
@@ -398,8 +380,8 @@ def compute_band_power_spectrum(
         eeg = eeg[np.newaxis, :]
 
     n_channels, n_samples = eeg.shape
-    nperseg = int(window_s * fs)
-    noverlap = int(nperseg * overlap)
+    nperseg = min(max(1, int(window_s * fs)), n_samples)
+    noverlap = min(int(nperseg * overlap), nperseg - 1)
 
     all_freqs = None
     all_psd = []
@@ -527,7 +509,9 @@ class SleepTransientGenerator:
         where σ = duration_s / 4.
         """
         if t is None:
-            raise ValueError("Must provide time array t.")
+            if n_samples is None:
+                raise ValueError("Must provide either the time array t or n_samples.")
+            t = np.arange(n_samples) / self.fs
 
         sigma = duration_s / 4.0
         envelope = np.exp(-0.5 * ((t - center_time) / sigma) ** 2)
@@ -993,7 +977,6 @@ class SeizurePatternGenerator:
         """
         n_ch = self.n_channels
         duration = t[-1]
-        n_samples = len(t)
 
         # Number of IEDs
         n_spikes = self.rng.poisson(spike_rate_hz * duration)
@@ -1327,7 +1310,7 @@ class EEGGenerator(BaseSignal):
     >>> gen_awake = EEGGenerator(config_awake)
     >>> eeg_awake = gen_awake.generate()
     >>> eeg_awake.shape
-    (10,)
+    (2560,)
     """
 
     def __init__(self, config: EEGConfig) -> None:
@@ -1346,6 +1329,12 @@ class EEGGenerator(BaseSignal):
             rng=self.rng, fs=self.fs, n_channels=n_ch
         )
         self.erp_gen = ERPGenerator(rng=self.rng, fs=self.fs)
+
+    def reset_rng(self) -> None:
+        """Restart the random stream from the seed, for the transient generators as well."""
+        super().reset_rng()
+        for helper in (self.sleep_gen, self.seizure_gen, self.erp_gen):
+            helper.rng = self.rng
 
     def validate_parameters(self) -> Tuple[bool, str]:
         """
@@ -1382,44 +1371,32 @@ class EEGGenerator(BaseSignal):
         5. Inject state-specific transients (spindles, K-complexes, seizures)
         6. Zero-mean and return
         """
-        n_ch = self.config.n_channels
-        n_samples = self.n_samples
-        t = self.t
+        return self._finalize_channels(self._synthesize_channels())
+
+    def _synthesize_channels(self) -> np.ndarray:
+        """Background rhythm plus state-specific transients, shape (n_channels, n_samples)."""
         state = self.config.state.lower()
-
-        # 1. Get state-specific power weights
         profile = self._get_state_profile(state)
-        amplitude = profile.get("amplitude_uv", self.config.amplitude_uv)
-        w_1f = profile.get("1f", 0.3)
-
-        # 2. Spatial mixing matrix (Cholesky)
-        L = compute_cholesky_mixing(
+        mixing = compute_cholesky_mixing(
             corr_matrix=self.config.corr_matrix,
-            n_channels=n_ch,
+            n_channels=self.config.n_channels,
             base_corr=0.60,
         )
+        background = self._synthesize_background(profile, profile["1f"], profile["amplitude_uv"], mixing)
+        return self._inject_state_transients(background, self.t, state)
 
-        # 3. Synthesize background rhythms
-        background = self._synthesize_background(profile, w_1f, amplitude, L)
-
-        # 4. Inject state-specific transients
-        output = self._inject_state_transients(background.copy(), t, state)
-
-        # 5. Zero-mean centering
-        for c in range(n_ch):
-            output[c] -= np.mean(output[c])
-
-        # 6. Return
-        if n_ch == 1:
-            return output[0]
-        return output
+    @staticmethod
+    def _finalize_channels(channels: np.ndarray) -> np.ndarray:
+        """Remove the mean of every channel and return a 1-D array for a single channel."""
+        channels = channels - np.mean(channels, axis=1, keepdims=True)
+        return channels[0] if len(channels) == 1 else channels
 
     def _get_state_profile(self, state: str) -> Dict[str, Any]:
         """
-        Retrieve the brain state power profile.
+        Return the power profile in effect: that of the brain state, updated with the config.
 
-        If state matches a known profile, return it. Otherwise fall back to
-        the user-specified config band powers.
+        `band_powers`, `background_1f_power` and `amplitude_uv` of the configuration
+        replace the respective part of the state profile when they are set.
 
         Parameters
         ----------
@@ -1429,16 +1406,19 @@ class EEGGenerator(BaseSignal):
         Returns
         -------
         Dict[str, Any]
-            Power profile dictionary.
+            Power profile dictionary: one weight per band, '1f' and 'amplitude_uv'.
         """
-        if state in BRAIN_STATE_PROFILES:
-            return dict(BRAIN_STATE_PROFILES[state])
-        else:
-            # Custom state: use user config
-            profile = dict(self.config.band_powers)
+        if state not in BRAIN_STATE_PROFILES:
+            raise ValueError(f"Unknown brain state '{state}'. Use one of {sorted(BRAIN_STATE_PROFILES)}.")
+
+        profile = dict(BRAIN_STATE_PROFILES[state])
+        if self.config.band_powers is not None:
+            profile = {**self.config.band_powers, "1f": profile["1f"], "amplitude_uv": profile["amplitude_uv"]}
+        if self.config.background_1f_power is not None:
             profile["1f"] = self.config.background_1f_power
+        if self.config.amplitude_uv is not None:
             profile["amplitude_uv"] = self.config.amplitude_uv
-            return profile
+        return profile
 
     def _synthesize_background(
         self,
@@ -1841,7 +1821,8 @@ class EEGGenerator(BaseSignal):
         Parameters
         ----------
         channels : np.ndarray
-            EEG channels of shape (n_ch, n_samples).
+            EEG channels of shape (n_ch, n_samples), or (n_samples,) for one channel.
+            The potentials are added in place.
         t : np.ndarray
             Time axis.
         erp_type : str
@@ -1857,15 +1838,17 @@ class EEGGenerator(BaseSignal):
             Modified EEG channels with ERPs.
         """
         n_ch = self.config.n_channels
-        duration = self.duration_s
+        erp_type = erp_type.lower().strip()
+        if erp_type not in {"p300", "n400", "mmn", "n200"}:
+            raise ValueError(f"Unknown ERP type '{erp_type}'. Use 'p300', 'n400', 'mmn' or 'n200'.")
 
         if event_times is None:
-            n_events = max(1, int(duration / 2.0))
-            event_times = list(np.linspace(0.5, duration - 1.0, n_events))
+            event_times = self._default_event_times()
 
         if erp_channels is None:
             erp_channels = list(range(n_ch))
 
+        rows = np.atleast_2d(channels)  # View of the input, also for a single 1-D channel
         for t_ev in event_times:
             if erp_type == "p300":
                 erp = self.erp_gen.generate_p300(
@@ -1881,15 +1864,12 @@ class EEGGenerator(BaseSignal):
                 )
             elif erp_type == "mmn":
                 erp = self.erp_gen.generate_mismatch_negativity(t_ev, t)
-            elif erp_type == "n200":
-                erp = self.erp_gen.generate_n200(t_ev, t)
             else:
-                warnings.warn(f"Unknown ERP type '{erp_type}'. Skipping.")
-                continue
+                erp = self.erp_gen.generate_n200(t_ev, t)
 
             for c in erp_channels:
                 if c < n_ch:
-                    channels[c] += erp * self.rng.uniform(0.8, 1.2)
+                    rows[c] += erp * self.rng.uniform(0.8, 1.2)
 
         return channels
 
@@ -1914,48 +1894,28 @@ class EEGGenerator(BaseSignal):
             - EEG signal (n_ch, n_samples) or (n_samples,)
             - List of event onset times used
         """
-        n_ch = self.config.n_channels
-        n_samples = self.n_samples
-        t = self.t
-        state = self.config.state.lower()
-
-        profile = self._get_state_profile(state)
-        amplitude = profile.get("amplitude_uv", self.config.amplitude_uv)
-        w_1f = profile.get("1f", 0.3)
-
-        L = compute_cholesky_mixing(
-            corr_matrix=self.config.corr_matrix,
-            n_channels=n_ch,
-        )
-
-        background = self._synthesize_background(profile, w_1f, amplitude, L)
-        output = self._inject_state_transients(background.copy(), t, state)
-
-        # Set up event times
         if event_times is None:
-            n_events = max(1, int(self.duration_s / 2.0))
-            event_times = list(np.linspace(0.5, self.duration_s - 1.0, n_events))
+            event_times = self._default_event_times()
 
-        output = self.inject_erp(output, t, erp_type=erp_type, event_times=event_times)
+        output = self._synthesize_channels()
+        output = self.inject_erp(output, self.t, erp_type=erp_type, event_times=event_times)
+        return self._set_realisation(self._finalize_channels(output)), event_times
 
-        # Zero-mean
-        for c in range(n_ch):
-            output[c] -= np.mean(output[c])
-
-        if n_ch == 1:
-            return output[0], event_times
-        return output, event_times
+    def _default_event_times(self) -> List[float]:
+        """One stimulus every two seconds, leaving room for the response at the end."""
+        n_events = max(1, int(self.duration_s / 2.0))
+        return list(np.linspace(0.5, self.duration_s - 1.0, n_events))
 
     def get_band_powers(self) -> Dict[str, float]:
         """
-        Generate EEG and compute frequency band power estimates.
+        Compute frequency band power estimates of the current realisation.
 
         Returns
         -------
         Dict[str, float]
             Dictionary mapping band name to absolute power (µV²).
         """
-        eeg = self.generate()
+        eeg = self.generate_cached()
         band_data = compute_band_power_spectrum(eeg, self.fs)
         return {k: v for k, v in band_data.items() if k not in ("freqs", "psd")}
 
@@ -1963,20 +1923,24 @@ class EEGGenerator(BaseSignal):
         """
         Return a summary of the EEG generator configuration.
 
+        Amplitude, band weights and 1/f share are the values in effect, i.e. those of
+        the brain state unless the configuration sets its own.
+
         Returns
         -------
         Dict[str, Any]
             Configuration summary dictionary.
         """
+        profile = self._get_state_profile(self.config.state.lower())
         return {
             "state": self.config.state,
             "n_channels": self.config.n_channels,
             "fs_hz": self.fs,
             "duration_s": self.duration_s,
-            "amplitude_uv": self.config.amplitude_uv,
+            "amplitude_uv": profile["amplitude_uv"],
             "alpha_peak_hz": self.config.alpha_peak_hz,
-            "band_powers": dict(self.config.band_powers),
-            "background_1f_power": self.config.background_1f_power,
+            "band_powers": {k: v for k, v in profile.items() if k not in ("1f", "amplitude_uv")},
+            "background_1f_power": profile["1f"],
             "n_samples": self.n_samples,
             "seed": self.config.seed,
         }
@@ -2250,14 +2214,14 @@ def batch_generate_eeg_states(
     results: Dict[str, np.ndarray] = {}
     for i, state in enumerate(states):
         rng_seed = (seed + i) if seed is not None else None
-        config = EEGConfig(
-            fs=fs,
-            duration_s=duration_s,
-            state=state,
-            n_channels=n_channels,
-            seed=rng_seed,
-        )
         try:
+            config = EEGConfig(
+                fs=fs,
+                duration_s=duration_s,
+                state=state,
+                n_channels=n_channels,
+                seed=rng_seed,
+            )
             results[state] = EEGGenerator(config).generate()
         except Exception as exc:
             warnings.warn(f"Failed to generate EEG state '{state}': {exc}")

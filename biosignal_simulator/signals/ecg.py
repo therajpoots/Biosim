@@ -21,12 +21,13 @@ the complete VCG signal.
 
 12-Lead Projection
 ------------------
-The Frank lead system VCG (X, Y, Z orthogonal leads) is projected to 12 standard clinical
-ECG leads (I, II, III, aVR, aVL, aVF, V1-V6) using the inverse Dower matrix:
+The Frank lead system VCG (X = left, Y = inferior, Z = posterior) is projected to 12
+standard clinical ECG leads (I, II, III, aVR, aVL, aVF, V1-V6) using the Dower matrix:
 
     V_12(t) = P_Dower @ d(t)
 
-where P_Dower is the standard 12x3 Dower transformation matrix.
+where P_Dower is the standard 12x3 Dower transformation matrix. Leads III, aVR, aVL and aVF
+follow from I and II, so Einthoven's and Goldberger's relations hold exactly.
 
 Arrhythmias and Pathologies Supported
 --------------------------------------
@@ -52,8 +53,8 @@ Arrhythmias and Pathologies Supported
 References
 ----------
 - Macfarlane, P.W. et al. (2010). Comprehensive Electrocardiology.
-- Dower, G.E. et al. (1988). Derivation of the 12-Lead Electrocardiogram from Four
-  (EASI) Electrodes. J Electrocardiol.
+- Dower, G.E., Machado, H.B. & Osborne, J.A. (1980). On Deriving the Electrocardiogram from
+  Vectorcardiographic Leads. Clinical Cardiology, 3(2), 87-95.
 - Clifford, G.D. et al. (2006). Advanced Methods for ECG Analysis.
 - Pan, J. & Tompkins, W.J. (1985). A Real-Time QRS Detection Algorithm.
 """
@@ -61,16 +62,16 @@ References
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass, field
-from enum import Enum, auto
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from dataclasses import dataclass, field, replace
+from enum import Enum
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy import signal as sp_signal
-from scipy.interpolate import interp1d
 
 from biosignal_simulator.core.base import BaseSignal
 from biosignal_simulator.core.config import ECGConfig
+from biosignal_simulator.core.math_utils import filter_white_noise, zero_phase_sosfilt
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -163,13 +164,14 @@ class VCGWaveComponents:
     dt_Q, dt_S, dt_T : float
         Timing offsets relative to R-peak for Q, S, and T waves.
     """
-    # Direction vectors (Frank XYZ: X = left, Y = down, Z = back)
-    v_P: np.ndarray = field(default_factory=lambda: np.array([0.30, 0.40, 0.10]))
-    v_Q: np.ndarray = field(default_factory=lambda: np.array([-0.15, 0.05, 0.15]))
-    v_R: np.ndarray = field(default_factory=lambda: np.array([0.70, 0.60, -0.15]))
-    v_S: np.ndarray = field(default_factory=lambda: np.array([-0.25, -0.30, -0.20]))
-    v_T: np.ndarray = field(default_factory=lambda: np.array([0.45, 0.45, 0.05]))
-    v_ST: np.ndarray = field(default_factory=lambda: np.array([0.45, 0.45, 0.05]))
+    # Direction vectors (Frank XYZ: X = left, Y = inferior, Z = posterior): atrial, septal and
+    # repolarization forces point forward, the main and terminal QRS forces backward
+    v_P: np.ndarray = field(default_factory=lambda: np.array([0.30875, 0.37331, -0.10]))
+    v_Q: np.ndarray = field(default_factory=lambda: np.array([-0.13688, 0.00996, -0.15]))
+    v_R: np.ndarray = field(default_factory=lambda: np.array([0.68688, 0.64004, 0.15]))
+    v_S: np.ndarray = field(default_factory=lambda: np.array([-0.26749, -0.24661, 0.20]))
+    v_T: np.ndarray = field(default_factory=lambda: np.array([0.45437, 0.43665, -0.05]))
+    v_ST: np.ndarray = field(default_factory=lambda: np.array([0.45437, 0.43665, -0.05]))
 
     # Base amplitudes
     amp_P: float = 0.225
@@ -198,20 +200,22 @@ class VCGWaveComponents:
 
 # Standard 12x3 Dower matrix for projecting Frank VCG (X, Y, Z) to 12 ECG leads.
 # Row order: I, II, III, aVR, aVL, aVF, V1, V2, V3, V4, V5, V6
-# Reference: Dower et al. (1988), J Electrocardiol
+# Reference: Dower, Machado & Osborne (1980), Clin Cardiol 3(2):87-95
+_LEAD_I = np.array([0.632, -0.235, 0.059])
+_LEAD_II = np.array([0.235, 1.066, -0.132])
 DOWER_MATRIX = np.array([
-    [ 0.632, -0.235,  0.059],  # Lead I
-    [ 0.235,  1.066, -0.132],  # Lead II
-    [-0.397,  0.831, -0.191],  # Lead III
-    [-0.433, -0.415,  0.037],  # aVR
-    [ 0.515, -0.533,  0.125],  # aVL
-    [-0.081,  0.948, -0.162],  # aVF
-    [ 0.229,  0.191, -0.735],  # V1
-    [ 0.266,  0.554, -1.045],  # V2
-    [ 0.339,  0.697, -0.951],  # V3
-    [ 0.398,  0.939, -0.771],  # V4
-    [ 0.711,  1.221, -0.410],  # V5
-    [ 0.766,  0.899, -0.220],  # V6
+    _LEAD_I,                          # Lead I
+    _LEAD_II,                         # Lead II
+    _LEAD_II - _LEAD_I,               # Lead III = II - I
+    -0.5 * (_LEAD_I + _LEAD_II),      # aVR = -(I + II) / 2
+    _LEAD_I - 0.5 * _LEAD_II,         # aVL = I - II / 2
+    _LEAD_II - 0.5 * _LEAD_I,         # aVF = II - I / 2
+    [-0.515,  0.157, -0.917],         # V1
+    [ 0.044,  0.164, -1.387],         # V2
+    [ 0.882,  0.098, -1.277],         # V3
+    [ 1.213,  0.127, -0.601],         # V4
+    [ 1.125,  0.127, -0.086],         # V5
+    [ 0.831,  0.076,  0.230],         # V6
 ], dtype=np.float64)
 
 LEAD_NAMES = ['I', 'II', 'III', 'aVR', 'aVL', 'aVF',
@@ -280,10 +284,10 @@ def _add_vcg_wave(
     direction : np.ndarray
         3-element unit direction vector in Frank XYZ space.
     """
-    env = _gaussian_pulse(t, center, sigma, amplitude)
-    vcg[0] += env * direction[0]
-    vcg[1] += env * direction[1]
-    vcg[2] += env * direction[2]
+    # Beyond 9 sigma the pulse is below 1e-17 of its peak and cannot change the sum
+    start, stop = np.searchsorted(t, [center - 9.0 * sigma, center + 9.0 * sigma])
+    if start < stop:
+        vcg[:, start:stop] += direction[:, None] * _gaussian_pulse(t[start:stop], center, sigma, amplitude)
 
 
 def _apply_iir_filter(
@@ -334,15 +338,15 @@ def _apply_iir_filter(
         return signal_arr
 
     if filter_type == "butter":
-        b, a = sp_signal.butter(order, wn, btype=btype)
+        sos = sp_signal.butter(order, wn, btype=btype, output="sos")
     elif filter_type == "cheby1":
-        b, a = sp_signal.cheby1(order, 0.5, wn, btype=btype)
+        sos = sp_signal.cheby1(order, 0.5, wn, btype=btype, output="sos")
     elif filter_type == "bessel":
-        b, a = sp_signal.bessel(order, wn, btype=btype, norm="phase")
+        sos = sp_signal.bessel(order, wn, btype=btype, norm="phase", output="sos")
     else:
-        b, a = sp_signal.butter(order, wn, btype=btype)
+        raise ValueError(f"Unknown filter_type '{filter_type}'. Use 'butter', 'cheby1' or 'bessel'.")
 
-    return sp_signal.filtfilt(b, a, signal_arr)
+    return zero_phase_sosfilt(sos, signal_arr)
 
 
 def _compute_qtc(qt: float, rr: float, method: str = "bazett") -> float:
@@ -389,7 +393,7 @@ def _compute_qtc(qt: float, rr: float, method: str = "bazett") -> float:
 def _lognormal_rr(rng: np.random.Generator, mean_rr: float, hrv_std: float) -> float:
     """
     Sample a single RR interval from a lognormal distribution parameterized by
-    mean and coefficient of variation (CV = hrv_std).
+    its mean and standard deviation.
 
     Parameters
     ----------
@@ -418,7 +422,7 @@ def _afib_rr_interval(rng: np.random.Generator, mean_rr: float) -> float:
     Sample an RR interval for Atrial Fibrillation — extreme irregularity.
 
     AFib is characterized by very high RR variability. We model this using a
-    Gamma distribution (as clinically validated: Meriggi et al. 2013).
+    Gamma distribution with shape 2, i.e. a coefficient of variation of 0.71.
 
     Parameters
     ----------
@@ -432,7 +436,6 @@ def _afib_rr_interval(rng: np.random.Generator, mean_rr: float) -> float:
     float
         Sampled RR interval in seconds.
     """
-    # Gamma shape k ~ 2 gives moderate variability (CV ≈ 0.45-0.6 for AFib)
     k = 2.0
     theta = mean_rr / k
     return float(rng.gamma(shape=k, scale=theta))
@@ -516,16 +519,21 @@ def calculate_axis_from_vcg(vcg: np.ndarray, t: np.ndarray) -> Dict[str, float]:
     }
 
 
-def detect_r_peaks(ecg_lead: np.ndarray, fs: float, min_rr_s: float = 0.3) -> np.ndarray:
+def detect_r_peaks(ecg_lead: np.ndarray, fs: float, min_rr_s: float = 0.2) -> np.ndarray:
     """
-    Simple Pan-Tompkins inspired R-peak detector for a single ECG lead.
+    Simple Pan-Tompkins inspired beat detector for a single ECG lead.
 
     This implements a lightweight version suitable for synthetic ECG evaluation:
     1. Bandpass filter (5-15 Hz)
     2. Differentiate
     3. Square
     4. Moving average integration
-    5. Adaptive threshold with refractory period
+    5. Peaks above half of the maximum, with refractory period
+    6. Largest deflection of the QRS complex, which is negative in leads such as V1
+
+    The threshold is the same for the whole record, so beats with a much smaller QRS
+    complex than the largest one are missed. The exact beat times of a simulated signal
+    are available as `ECGGenerator.beat_events`.
 
     Parameters
     ----------
@@ -534,7 +542,7 @@ def detect_r_peaks(ecg_lead: np.ndarray, fs: float, min_rr_s: float = 0.3) -> np
     fs : float
         Sampling frequency in Hz.
     min_rr_s : float
-        Minimum RR interval in seconds (refractory period). Default: 0.3 s.
+        Minimum RR interval in seconds (refractory period). Default: 0.2 s.
 
     Returns
     -------
@@ -545,33 +553,40 @@ def detect_r_peaks(ecg_lead: np.ndarray, fs: float, min_rr_s: float = 0.3) -> np
     ----------
     - Pan, J. & Tompkins, W.J. (1985). IEEE Trans. Biomed. Eng., 32(3), 230-236.
     """
+    if len(ecg_lead) == 0:
+        return np.array([], dtype=int)
+
     # Step 1: Bandpass filter (5-15 Hz)
     filtered = _apply_iir_filter(ecg_lead, fs, low_hz=5.0, high_hz=15.0, order=2)
 
     # Step 2: Differentiate and square
-    diff = np.diff(filtered, prepend=filtered[0])
-    squared = diff ** 2
+    squared = np.diff(filtered, prepend=filtered[0]) ** 2
 
     # Step 3: Moving average integration (window ≈ 150 ms)
     win = max(1, int(0.15 * fs))
-    kernel = np.ones(win) / win
-    integrated = np.convolve(squared, kernel, mode="same")
+    integrated = np.convolve(squared, np.ones(win) / win, mode="same")[:len(squared)]
+    if np.max(integrated) <= 0.0:
+        return np.array([], dtype=int)
 
-    # Step 4: Adaptive threshold and peak detection
-    threshold = 0.5 * np.max(integrated)
-    min_samples = int(min_rr_s * fs)
+    # Step 4: One hump per beat; the padding finds beats at the ends of the record as well
+    min_samples = max(1, int(min_rr_s * fs))
+    humps, _ = sp_signal.find_peaks(
+        np.concatenate(([0.0], integrated, [0.0])),
+        height=0.5 * np.max(integrated),
+        distance=min_samples,
+    )
 
-    peaks = []
-    i = 0
-    while i < len(integrated):
-        if integrated[i] > threshold:
-            # Find local max in next min_samples window
-            end = min(i + min_samples, len(integrated))
-            local_idx = np.argmax(ecg_lead[i:end]) + i
-            peaks.append(local_idx)
-            i = end
-        else:
-            i += 1
+    # Step 5: Largest deflection of the QRS complex
+    baseline = np.median(ecg_lead)
+    peaks: List[int] = []
+    for hump in humps - 1:
+        first = max(0, hump - int(0.1 * fs))
+        centre = first + int(np.argmax(np.abs(filtered[first:hump + int(0.1 * fs) + 1])))
+        first = max(0, centre - int(0.05 * fs))
+        qrs = ecg_lead[first:centre + int(0.05 * fs) + 1]
+        peak = first + int(np.argmax(np.abs(qrs - baseline)))
+        if not peaks or peak - peaks[-1] >= min_samples:
+            peaks.append(peak)
 
     return np.array(peaks, dtype=int)
 
@@ -695,7 +710,7 @@ def vcg_loop_area(vcg: np.ndarray, plane: str = "frontal") -> float:
     Returns
     -------
     float
-        Signed loop area (positive = counter-clockwise, negative = clockwise).
+        Enclosed area, positive for both directions of rotation.
     """
     if plane == "frontal":
         x, y = vcg[0], vcg[1]   # X (left-right), Y (up-down)
@@ -707,7 +722,6 @@ def vcg_loop_area(vcg: np.ndarray, plane: str = "frontal") -> float:
         raise ValueError(f"Unknown VCG plane: {plane!r}. Use 'frontal', 'sagittal', 'transverse'.")
 
     # Shoelace formula for polygon area
-    n = len(x)
     area = 0.5 * np.abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
     return float(area)
 
@@ -759,6 +773,44 @@ class BeatEventGenerator:
         # Effective mean RR interval
         self._mean_rr = 60.0 / base_hr_bpm
 
+        # ST shift of conducted beats; the two ischemic rhythms have a typical one of their own
+        self._st_level = config.st_elevation
+        if self.rhythm == "stemi" and config.st_elevation == 0.0:
+            self._st_level = 0.25
+        elif self.rhythm == "ischemia":
+            self._st_level = -abs(config.st_elevation) if config.st_elevation != 0.0 else -0.15
+
+    def _rate_adapted_qt(self, resting_qt: float) -> float:
+        """QT interval, shortened with the square root of the RR interval above 100 bpm."""
+        return resting_qt * min(1.0, float(np.sqrt(self._mean_rr / 0.6)))
+
+    def _sinus_beat(self, r_time: float, **changes: Any) -> BeatEvent:
+        """Conducted sinus beat with the configured intervals; `changes` override single fields."""
+        event = BeatEvent(
+            r_time=r_time,
+            beat_type="normal",
+            pr_interval=self.config.pr_interval,
+            qrs_width=self.config.qrs_width,
+            qt_interval=self._rate_adapted_qt(0.40),
+            st_level=self._st_level,
+            p_amplitude_scale=1.0,
+            has_p_wave=True,
+        )
+        return replace(event, **changes)
+
+    def _ectopic_flags(self, probability: float) -> np.ndarray:
+        """
+        Decide after which sinus beats an ectopic beat follows.
+
+        A record that is long enough contains at least one, so that short records of an
+        ectopic rhythm do not turn out as plain sinus rhythm.
+        """
+        n_beats = int(self.duration_s / self._mean_rr)
+        flags = self.rng.random(n_beats + 100) < probability
+        if n_beats >= 2 and not np.any(flags[:n_beats - 1]):
+            flags[self.rng.integers(0, n_beats - 1)] = True
+        return flags
+
     def generate(self) -> List[BeatEvent]:
         """
         Generate the full list of beat events for the configured rhythm.
@@ -798,135 +850,97 @@ class BeatEventGenerator:
 
     def _generate_normal_variant(self) -> List[BeatEvent]:
         """Generate normal sinus rhythm with pathological QRS morphology overlays."""
-        events: List[BeatEvent] = []
-        curr_t = self._mean_rr * 0.5
-
-        # Rhythm-specific QRS parameters
-        qrs_width = self.config.qrs_width
-        qt_interval = 0.40
-        pr_interval = self.config.pr_interval
-
-        if self.rhythm == "rbbb":
-            qrs_width = 0.13  # >120 ms
-        elif self.rhythm == "lbbb":
-            qrs_width = 0.14  # >120 ms
-        elif self.rhythm == "wpw":
-            pr_interval = 0.09   # Short PR (delta wave present)
-            qrs_width = 0.11    # Widened QRS
-        elif self.rhythm == "long_qt":
-            qt_interval = 0.55  # QTc >500 ms at 72 bpm
-        elif self.rhythm == "stemi":
-            pass  # ST handled separately
-        elif self.rhythm == "ischemia":
-            pass  # ST handled separately
-        elif self.rhythm == "bradycardia":
+        if self.rhythm == "bradycardia":
             self._mean_rr = max(self._mean_rr, 60.0 / 50.0)
         elif self.rhythm == "tachycardia":
             self._mean_rr = min(self._mean_rr, 60.0 / 110.0)
 
+        # Rhythm-specific QRS parameters
+        changes: Dict[str, Any] = {}
+        if self.rhythm == "rbbb":
+            changes = {"qrs_width": 0.13}  # >120 ms
+        elif self.rhythm == "lbbb":
+            changes = {"qrs_width": 0.14}  # >120 ms
+        elif self.rhythm == "wpw":
+            # Short PR and widened QRS with a delta wave
+            changes = {"pr_interval": 0.09, "qrs_width": 0.11, "has_delta_wave": True}
+        elif self.rhythm == "long_qt":
+            changes = {"qt_interval": self._rate_adapted_qt(0.55)}  # QTc >500 ms at 72 bpm
+
+        events: List[BeatEvent] = []
+        curr_t = self._mean_rr * 0.5
         while curr_t < self.duration_s + 1.0:
             rr = self._next_normal_rr()
-            st_level = 0.0
-            has_delta = False
-
-            if self.rhythm == "stemi":
-                st_level = self.config.st_elevation
-            elif self.rhythm == "ischemia":
-                st_level = -abs(self.config.st_elevation) * 0.6
-            elif self.rhythm == "wpw":
-                has_delta = True
-
-            events.append(BeatEvent(
-                r_time=curr_t,
-                beat_type="normal",
-                pr_interval=pr_interval,
-                qrs_width=qrs_width,
-                qt_interval=qt_interval,
-                st_level=st_level,
-                p_amplitude_scale=1.0,
-                has_p_wave=True,
-                has_delta_wave=has_delta,
-            ))
+            events.append(self._sinus_beat(curr_t, **changes))
             curr_t += rr
 
         return events
 
     def _generate_with_pvcs(self) -> List[BeatEvent]:
-        """Normal rhythm with randomly inserted PVC beats (≈15% probability)."""
+        """
+        Sinus rhythm in which about 15 % of the beats are followed by a PVC.
+
+        The PVC comes early (55-72 % of the normal interval after the sinus beat), is wide
+        and has no P-wave. It blocks the next sinus beat without resetting the sinus node,
+        so the beat after it follows a full compensatory pause: both intervals around the
+        PVC add up to two normal ones.
+        """
         events: List[BeatEvent] = []
         curr_t = self._mean_rr * 0.5
-        last_was_pvc = False
+        flags = self._ectopic_flags(0.15)
+        beat = 0
 
         while curr_t < self.duration_s + 1.0:
-            is_pvc = False
+            events.append(self._sinus_beat(curr_t))
+            next_t = curr_t + self._next_normal_rr()
 
-            if not last_was_pvc and self.rng.random() < 0.15:
-                # PVC: arrives early, wide QRS, no P-wave, compensatory pause after
-                pvc_rr = self._mean_rr * self.rng.uniform(0.55, 0.72)
+            if flags[beat % len(flags)]:
                 events.append(BeatEvent(
-                    r_time=curr_t,
+                    r_time=curr_t + self._mean_rr * self.rng.uniform(0.55, 0.72),
                     beat_type="pvc",
                     pr_interval=0.0,
                     qrs_width=self.rng.uniform(0.14, 0.18),
-                    qt_interval=self.rng.uniform(0.36, 0.42),
+                    qt_interval=self._rate_adapted_qt(self.rng.uniform(0.36, 0.42)),
                     st_level=0.0,
                     p_amplitude_scale=0.0,
                     has_p_wave=False,
                 ))
-                # Compensatory pause
-                curr_t += pvc_rr + self._mean_rr * self.rng.uniform(1.3, 1.55)
-                is_pvc = True
-            else:
-                rr = self._next_normal_rr()
-                events.append(BeatEvent(
-                    r_time=curr_t,
-                    beat_type="normal",
-                    pr_interval=self.config.pr_interval,
-                    qrs_width=self.config.qrs_width,
-                    qt_interval=0.40,
-                    st_level=0.0,
-                    p_amplitude_scale=1.0,
-                    has_p_wave=True,
-                ))
-                curr_t += rr
+                next_t += self._next_normal_rr()
 
-            last_was_pvc = is_pvc
+            curr_t = next_t
+            beat += 1
 
         return events
 
     def _generate_with_pacs(self) -> List[BeatEvent]:
-        """Normal rhythm with randomly inserted PAC beats (≈12% probability)."""
+        """
+        Sinus rhythm in which about 12 % of the beats are followed by a PAC.
+
+        The PAC comes early (65-82 % of the normal interval after the sinus beat) with an
+        abnormal P-wave and a narrow QRS. It resets the sinus node, so the pause after it
+        is not compensatory: the next sinus beat follows after 100-115 % of an interval.
+        """
         events: List[BeatEvent] = []
         curr_t = self._mean_rr * 0.5
+        flags = self._ectopic_flags(0.12)
+        beat = 0
 
         while curr_t < self.duration_s + 1.0:
-            if self.rng.random() < 0.12:
-                # PAC: slightly early, narrow QRS, abnormal P-wave morphology
-                pac_rr = self._mean_rr * self.rng.uniform(0.65, 0.82)
-                events.append(BeatEvent(
-                    r_time=curr_t,
+            events.append(self._sinus_beat(curr_t))
+            rr = self._next_normal_rr()
+
+            if flags[beat % len(flags)]:
+                curr_t += self._mean_rr * self.rng.uniform(0.65, 0.82)
+                events.append(self._sinus_beat(
+                    curr_t,
                     beat_type="pac",
                     pr_interval=self.rng.uniform(0.10, 0.14),  # Often shorter
-                    qrs_width=self.config.qrs_width,  # Narrow QRS (supraventricular)
-                    qt_interval=0.40,
-                    st_level=0.0,
                     p_amplitude_scale=self.rng.uniform(0.4, 0.8),  # Abnormal P-wave
-                    has_p_wave=True,
                 ))
-                curr_t += pac_rr + self._next_normal_rr() * self.rng.uniform(0.9, 1.1)
-            else:
-                rr = self._next_normal_rr()
-                events.append(BeatEvent(
-                    r_time=curr_t,
-                    beat_type="normal",
-                    pr_interval=self.config.pr_interval,
-                    qrs_width=self.config.qrs_width,
-                    qt_interval=0.40,
-                    st_level=0.0,
-                    p_amplitude_scale=1.0,
-                    has_p_wave=True,
-                ))
-                curr_t += rr
+                rr *= self.rng.uniform(1.0, 1.15)
+
+            curr_t += rr
+            beat += 1
 
         return events
 
@@ -934,22 +948,19 @@ class BeatEventGenerator:
         """
         Atrial Fibrillation: no P-waves, highly irregular RR intervals.
 
-        RR intervals follow a Gamma distribution with high CV (≈ 0.45-0.60).
-        F-waves (fibrillatory baseline) are generated separately in the main
-        generator and superimposed on the VCG.
+        RR intervals follow a Gamma distribution, limited to at least 0.3 s, with a
+        coefficient of variation of about 0.6-0.7. F-waves (fibrillatory baseline) are
+        generated separately in the main generator and superimposed on the VCG.
         """
         events: List[BeatEvent] = []
         curr_t = self._mean_rr * 0.3
 
         while curr_t < self.duration_s + 1.0:
             rr = _afib_rr_interval(self.rng, self._mean_rr)
-            events.append(BeatEvent(
-                r_time=curr_t,
-                beat_type="normal",
+            events.append(self._sinus_beat(
+                curr_t,
                 pr_interval=0.0,
-                qrs_width=self.config.qrs_width,
-                qt_interval=0.38,
-                st_level=0.0,
+                qt_interval=self._rate_adapted_qt(0.38),
                 p_amplitude_scale=0.0,
                 has_p_wave=False,
             ))
@@ -970,13 +981,10 @@ class BeatEventGenerator:
 
         while curr_t < self.duration_s + 1.0:
             rr = _flutter_rr_interval(self.rng, flutter_rate, conduction_ratio)
-            events.append(BeatEvent(
-                r_time=curr_t,
-                beat_type="normal",
+            events.append(self._sinus_beat(
+                curr_t,
                 pr_interval=0.14,
-                qrs_width=self.config.qrs_width,
-                qt_interval=0.38,
-                st_level=0.0,
+                qt_interval=0.38 * min(1.0, float(np.sqrt(rr / 0.6))),
                 p_amplitude_scale=0.0,  # Flutter waves, not P-waves
                 has_p_wave=False,
             ))
@@ -992,11 +1000,17 @@ class BeatEventGenerator:
         """
         Ventricular Tachycardia: rapid, regular, wide QRS complexes.
 
-        Rate: 120-250 bpm. No visible P-waves. Wide, monomorphic QRS.
+        The rate is the configured heart rate if that is at least 120 bpm, otherwise a
+        random one of 150-200 bpm. No visible P-waves. Wide, monomorphic QRS: all beats
+        of a record have the same width.
         """
         events: List[BeatEvent] = []
         vtach_hr = self.rng.uniform(150.0, 200.0)
+        if self.config.heart_rate >= 120.0:
+            vtach_hr = self.config.heart_rate
         vtach_rr = 60.0 / vtach_hr
+        qt_interval = 0.35 * min(1.0, float(np.sqrt(vtach_rr / 0.6)))
+        qrs_width = self.rng.uniform(0.14, 0.20)  # Very wide QRS
         curr_t = vtach_rr * 0.5
 
         while curr_t < self.duration_s + 1.0:
@@ -1005,8 +1019,8 @@ class BeatEventGenerator:
                 r_time=curr_t + jitter,
                 beat_type="vtach",
                 pr_interval=0.0,
-                qrs_width=self.rng.uniform(0.14, 0.20),  # Very wide QRS
-                qt_interval=0.35,
+                qrs_width=qrs_width,
+                qt_interval=qt_interval,
                 st_level=0.0,
                 p_amplitude_scale=0.0,
                 has_p_wave=False,
@@ -1038,30 +1052,9 @@ class BeatEventGenerator:
         while curr_t < self.duration_s + 1.0:
             rr = self._next_normal_rr()
             beat_count += 1
-
-            if beat_count % 3 == 0:
-                # Dropped beat: P-wave occurs but no QRS
-                events.append(BeatEvent(
-                    r_time=curr_t,
-                    beat_type="dropped",
-                    pr_interval=self.config.pr_interval,
-                    qrs_width=0.0,
-                    qt_interval=0.0,
-                    st_level=0.0,
-                    p_amplitude_scale=1.0,
-                    has_p_wave=True,
-                ))
-            else:
-                events.append(BeatEvent(
-                    r_time=curr_t,
-                    beat_type="normal",
-                    pr_interval=self.config.pr_interval,  # Fixed PR in Mobitz II
-                    qrs_width=self.config.qrs_width,
-                    qt_interval=0.40,
-                    st_level=0.0,
-                    p_amplitude_scale=1.0,
-                    has_p_wave=True,
-                ))
+            # Dropped beat: P-wave occurs but no QRS
+            is_dropped = beat_count % 3 == 0
+            events.append(self._sinus_beat(curr_t, beat_type="dropped" if is_dropped else "normal"))
             curr_t += rr
 
         return events
@@ -1072,46 +1065,29 @@ class BeatEventGenerator:
         followed by a dropped beat, then reset.
 
         Typical Wenckebach cycle length: 3:2 to 5:4 (P-waves per QRS).
-        PR increments by ≈20-40 ms per beat.
+        PR increments by ≈20-40 ms per beat. The sinus node keeps its rhythm, so the
+        P-waves stay regular and it is the QRS complexes that come later and later.
         """
         events: List[BeatEvent] = []
         curr_t = self._mean_rr * 0.5
 
         # Wenckebach parameters
         cycle_length = int(self.rng.choice([3, 4, 5]))  # Beats per cycle (last is dropped)
-        pr_base = self.config.pr_interval
-        pr_increment = self.rng.uniform(0.020, 0.040)  # ms per beat
+        pr_increment = self.rng.uniform(0.020, 0.040)  # Seconds per beat
 
         beat_in_cycle = 0
-
         while curr_t < self.duration_s + 1.0:
             rr = self._next_normal_rr()
             beat_in_cycle += 1
-
-            if beat_in_cycle == cycle_length:
-                # Dropped beat at the end of Wenckebach cycle
-                events.append(BeatEvent(
-                    r_time=curr_t,
-                    beat_type="dropped",
-                    pr_interval=pr_base + (beat_in_cycle - 1) * pr_increment,
-                    qrs_width=0.0,
-                    qt_interval=0.0,
-                    st_level=0.0,
-                    p_amplitude_scale=1.0,
-                    has_p_wave=True,
-                ))
+            pr_delay = (beat_in_cycle - 1) * pr_increment
+            is_dropped = beat_in_cycle == cycle_length
+            events.append(self._sinus_beat(
+                curr_t + pr_delay,
+                beat_type="dropped" if is_dropped else "normal",
+                pr_interval=self.config.pr_interval + pr_delay,
+            ))
+            if is_dropped:
                 beat_in_cycle = 0
-            else:
-                events.append(BeatEvent(
-                    r_time=curr_t,
-                    beat_type="normal",
-                    pr_interval=pr_base + (beat_in_cycle - 1) * pr_increment,
-                    qrs_width=self.config.qrs_width,
-                    qt_interval=0.40,
-                    st_level=0.0,
-                    p_amplitude_scale=1.0,
-                    has_p_wave=True,
-                ))
             curr_t += rr
 
         return events
@@ -1202,6 +1178,9 @@ class ECGGenerator(BaseSignal):
         Names of the 12 standard ECG leads.
     vcg_components : VCGWaveComponents
         VCG direction vectors and amplitudes.
+    beat_events : list of BeatEvent
+        Beats of the current realisation with their exact R times and types, e.g. as the
+        reference for a beat detector. Empty before the first `generate()` and for VFib.
 
     Examples
     --------
@@ -1244,7 +1223,8 @@ class ECGGenerator(BaseSignal):
             n_channels=n_ch,
         )
         self.config = config
-        self.lead_names: List[str] = LEAD_NAMES
+        self.lead_names: List[str] = list(LEAD_NAMES)
+        self.beat_events: List[BeatEvent] = []
 
         # Build default VCG wave components from config
         self.vcg_components = self._build_vcg_components()
@@ -1304,55 +1284,33 @@ class ECGGenerator(BaseSignal):
         ValueError
             If an unknown lead name is requested.
         """
-        t = self.t
-        fs = self.fs
-        n_samples = self.n_samples
         rhythm = self.config.rhythm_type.lower()
+        t = self.t
 
-        # Determine effective heart rate
-        target_hr = self._effective_heart_rate(rhythm)
-        mean_rr = 60.0 / target_hr
-
-        # Generate beat events
         beat_gen = BeatEventGenerator(
             rhythm=rhythm,
-            base_hr_bpm=target_hr,
+            base_hr_bpm=self._effective_heart_rate(rhythm),
             hrv_std_s=self.config.hr_variability_std,
             duration_s=self.config.duration_s,
             rng=self.rng,
             config=self.config,
         )
-        beat_events = beat_gen.generate()
+        self.beat_events = beat_gen.generate()
 
-        # Handle VFib separately (pure chaotic signal)
         if rhythm == "vfib":
-            return self._generate_vfib_signal()
+            # Pure chaotic signal without beats
+            vcg = self._generate_vfib_vcg()
+        else:
+            vcg = self._build_vcg_from_events(self.beat_events, t)
+            vcg = self._add_rhythm_baseline(vcg, t, rhythm, beat_gen)
+            vcg = self._apply_bundle_branch_block(vcg, t, rhythm, self.beat_events)
 
-        # Build 3D VCG from beat events
-        vcg = self._build_vcg_from_events(beat_events, t)
+        # Zero-mean centering, which also centres every projected lead
+        vcg -= np.mean(vcg, axis=1, keepdims=True)
+        self._vcg = vcg
+        self._ecg_12 = DOWER_MATRIX @ vcg
 
-        # Add rhythm-specific baseline signals
-        vcg = self._add_rhythm_baseline(vcg, t, rhythm, beat_gen)
-
-        # Apply bundle branch block morphology modifications
-        vcg = self._apply_bundle_branch_block(vcg, t, rhythm, beat_events)
-
-        # Zero-mean centering
-        for i in range(3):
-            vcg[i] -= np.mean(vcg[i])
-
-        # Project VCG to 12-lead ECG
-        ecg_12 = DOWER_MATRIX @ vcg
-
-        # Post-process for RBBB/LBBB precordial morphology
-        ecg_12 = self._apply_bundle_branch_precordial(ecg_12, rhythm)
-
-        # Zero-mean all leads
-        for i in range(12):
-            ecg_12[i] -= np.mean(ecg_12[i])
-
-        # Output selection
-        return self._select_output(vcg, ecg_12)
+        return self._select_output(self._vcg, self._ecg_12).copy()
 
     def _effective_heart_rate(self, rhythm: str) -> float:
         """
@@ -1374,7 +1332,7 @@ class ECGGenerator(BaseSignal):
         elif rhythm in {"tachycardia", "aflutter"}:
             return max(hr, 110.0)
         elif rhythm == "vtach":
-            return self.rng.uniform(150.0, 200.0)
+            return self.rng.uniform(150.0, 200.0)  # Start time only; see BeatEventGenerator
         elif rhythm == "complete_av_block":
             return 70.0  # Atrial rate; ventricular escape is separate
         else:
@@ -1507,7 +1465,8 @@ class ECGGenerator(BaseSignal):
             r_sigma = comp.sigma_R * width_scale
             s_sigma = comp.sigma_S * width_scale
 
-            _add_vcg_wave(vcg, t, r_t + comp.dt_Q, q_sigma, comp.amp_Q, comp.v_Q)
+            if rhythm != "lbbb":  # No initial septal forces in left bundle branch block
+                _add_vcg_wave(vcg, t, r_t + comp.dt_Q, q_sigma, comp.amp_Q, comp.v_Q)
             _add_vcg_wave(vcg, t, r_t, r_sigma, comp.amp_R, comp.v_R)
             _add_vcg_wave(vcg, t, r_t + comp.dt_S * width_scale, s_sigma, comp.amp_S, comp.v_S)
 
@@ -1595,17 +1554,15 @@ class ECGGenerator(BaseSignal):
         st_start = r_t + comp.dt_S + 0.02  # J-point
         st_end = r_t + event.qt_interval * 0.75  # T-wave peak
 
-        mask = (t >= st_start) & (t <= st_end)
-        if not np.any(mask):
+        start = np.searchsorted(t, st_start, side="left")
+        stop = np.searchsorted(t, st_end, side="right")
+        if start >= stop:
             return
 
-        t_sub = t[mask]
-        duration = max(st_end - st_start, 1e-6)
         # Sinusoidal ST arch
-        env_st = event.st_level * np.sin(np.pi * (t_sub - st_start) / duration)
-
-        for coord in range(3):
-            vcg[coord, mask] += env_st * comp.v_ST[coord]
+        duration = max(st_end - st_start, 1e-6)
+        env_st = event.st_level * np.sin(np.pi * (t[start:stop] - st_start) / duration)
+        vcg[:, start:stop] += comp.v_ST[:, None] * env_st
 
     def _add_rhythm_baseline(
         self,
@@ -1709,7 +1666,7 @@ class ECGGenerator(BaseSignal):
             if rhythm == "rbbb":
                 # RBBB: Add terminal late R' wave (rightward and anterior)
                 # Late activation of right ventricle via aberrant conduction
-                v_r_prime = np.array([-0.4, 0.2, 0.6])  # Rightward, anterior
+                v_r_prime = np.array([-0.34753, 0.03984, -0.6])  # Rightward, anterior
                 r_prime_center = r_t + 0.055 * width_scale  # Late terminal force
                 r_prime_sigma = comp.sigma_R * 1.2
                 r_prime_amp = comp.amp_R * 0.55
@@ -1717,8 +1674,8 @@ class ECGGenerator(BaseSignal):
 
             elif rhythm == "lbbb":
                 # LBBB: Notch the R wave in lateral direction + slow initial forces
-                # The normal early septal Q is absent; all forces go left
-                v_notch = np.array([0.65, 0.35, -0.05])  # Lateral-leftward
+                # The normal early septal Q is absent; all forces go left and backward
+                v_notch = np.array([0.63251, 0.40339, 0.35])  # Leftward, posterior
                 notch_center = r_t + 0.04 * width_scale
                 notch_sigma = comp.sigma_R * 0.8
                 notch_amp = comp.amp_R * 0.40
@@ -1726,97 +1683,41 @@ class ECGGenerator(BaseSignal):
 
         return vcg
 
-    def _apply_bundle_branch_precordial(
-        self, ecg_12: np.ndarray, rhythm: str
-    ) -> np.ndarray:
+    def _generate_vfib_vcg(self) -> np.ndarray:
         """
-        Apply precordial lead-specific post-processing for bundle branch blocks.
-
-        After VCG projection, RBBB shows RSR' pattern in V1 and wide S in V6.
-        LBBB shows broad monophasic R in V6 and QS pattern in V1.
-
-        Parameters
-        ----------
-        ecg_12 : np.ndarray
-            Shape (12, n_samples) 12-lead ECG.
-        rhythm : str
-            Rhythm type.
-
-        Returns
-        -------
-        np.ndarray
-            Modified 12-lead ECG.
-        """
-        if rhythm == "rbbb":
-            # Enhance RSR' pattern in V1 (lead index 6)
-            ecg_12[6] *= 1.15
-            # Add slight slurring to wide S in V6 (index 11) and Lead I (index 0)
-            ecg_12[11] *= 0.92
-            ecg_12[0] *= 0.88
-
-        elif rhythm == "lbbb":
-            # V1: Deep QS (invert and amplify)
-            ecg_12[6] *= -0.85
-            # V6, V5: Broad upright R (enhance)
-            ecg_12[10] *= 1.18
-            ecg_12[11] *= 1.20
-            # Lead I: Broad R
-            ecg_12[0] *= 1.12
-
-        return ecg_12
-
-    def _generate_vfib_signal(self) -> np.ndarray:
-        """
-        Generate Ventricular Fibrillation signal.
+        Generate the VCG of Ventricular Fibrillation.
 
         VFib is characterized by chaotic, disorganized electrical activity with
-        no recognizable P waves or QRS complexes. It is modeled as:
-        1. Band-limited (3-15 Hz) colored noise
-        2. Amplitude-modulated with a slow irregular envelope
-        3. Superposition of multiple chaotic frequency components
+        no recognizable P waves or QRS complexes. It is modeled as band-limited
+        (3-15 Hz) noise with a slowly pulsating amplitude. The three axes share most
+        of the activity and add some of their own.
 
         Returns
         -------
         np.ndarray
-            VFib signal in the same shape as the configured output type.
+            VCG of shape (3, n_samples).
         """
-        n_samples = self.n_samples
-        fs = self.fs
-        t = self.t
+        nyq = 0.5 * self.fs
+        sos = sp_signal.butter(3, [3.0 / nyq, min(15.0 / nyq, 0.95)], btype="bandpass", output="sos")
 
-        # Generate chaotic base noise
-        raw_noise = self.rng.normal(0.0, 1.0, size=n_samples)
+        def chaotic_component() -> np.ndarray:
+            component = filter_white_noise(sos, self.rng.normal(0.0, 1.0, size=self.n_samples))
+            return component / (np.std(component) + 1e-12)
 
-        # Band-limit to VFib frequency range (3-15 Hz)
-        vfib_signal = _apply_iir_filter(raw_noise, fs, low_hz=3.0, high_hz=15.0, order=3)
+        shared = chaotic_component()
 
-        # Slow amplitude modulation (0.5-2 Hz) — coarseness varies
+        # Slow amplitude modulation: the coarseness varies
         mod_freq = self.rng.uniform(0.8, 1.5)
-        amplitude_env = (0.6 + 0.4 * np.abs(np.sin(2.0 * np.pi * mod_freq * t)))
-        vfib_signal *= amplitude_env
+        envelope = 0.6 + 0.4 * np.abs(np.sin(2.0 * np.pi * mod_freq * self.t))
+
+        vcg = np.array([
+            shared,
+            0.85 * shared + 0.30 * chaotic_component(),
+            0.70 * shared + 0.35 * chaotic_component(),
+        ]) * envelope
 
         # Scale to realistic VFib amplitude (small, 0.1-0.3 mV)
-        vfib_signal = vfib_signal / (np.std(vfib_signal) + 1e-12) * 0.18
-
-        # Zero-mean
-        vfib_signal -= np.mean(vfib_signal)
-
-        # Project to requested output format
-        if self.config.lead_type.lower() == "12lead":
-            # Spread VFib across all 12 leads with slight variation
-            vcg = np.zeros((3, n_samples))
-            vcg[0] = vfib_signal
-            vcg[1] = vfib_signal * 0.85 + self.rng.normal(0, 0.02, n_samples)
-            vcg[2] = vfib_signal * 0.70 + self.rng.normal(0, 0.02, n_samples)
-            return DOWER_MATRIX @ vcg
-        elif self.config.lead_type.lower() == "vcg":
-            vcg = np.zeros((3, n_samples))
-            vcg[0] = vfib_signal
-            vcg[1] = vfib_signal * 0.85 + self.rng.normal(0, 0.02, n_samples)
-            vcg[2] = vfib_signal * 0.70 + self.rng.normal(0, 0.02, n_samples)
-            return vcg
-        else:
-            return vfib_signal
+        return 0.18 * vcg / (np.std(vcg[0]) + 1e-12)
 
     def _select_output(self, vcg: np.ndarray, ecg_12: np.ndarray) -> np.ndarray:
         """
@@ -1862,7 +1763,7 @@ class ECGGenerator(BaseSignal):
 
     def get_vcg_axis(self) -> Dict[str, float]:
         """
-        Compute and return the cardiac electrical axis from the generated VCG.
+        Compute and return the cardiac electrical axis of the current realisation.
 
         Returns
         -------
@@ -1870,52 +1771,37 @@ class ECGGenerator(BaseSignal):
             Dictionary with 'frontal_axis_deg', 'horizontal_axis_deg',
             'mean_X', 'mean_Y', 'mean_Z'.
         """
-        # Generate VCG component only for axis calculation
-        vcg_config = ECGConfig(
-            fs=self.config.fs,
-            duration_s=self.config.duration_s,
-            heart_rate=self.config.heart_rate,
-            rhythm_type=self.config.rhythm_type,
-            lead_type="vcg",
-            seed=self.config.seed,
-        )
-        vcg_gen = ECGGenerator(vcg_config)
-        vcg = vcg_gen.generate()
-        return calculate_axis_from_vcg(vcg, self.t)
+        self.generate_cached()
+        return calculate_axis_from_vcg(self._vcg, self.t)
 
-    def detect_peaks(self, lead_name: str = "II") -> np.ndarray:
+    def detect_peaks(self, lead_name: Optional[str] = None) -> np.ndarray:
         """
-        Detect R-peaks on a specified ECG lead using Pan-Tompkins algorithm.
+        Detect the R-peaks of the current realisation using Pan-Tompkins algorithm.
 
         Parameters
         ----------
-        lead_name : str
-            Lead to analyze. Default: 'II'.
+        lead_name : str, optional
+            Lead to analyze. By default the configured lead of a single-lead generator and
+            lead II otherwise.
 
         Returns
         -------
         np.ndarray
             Array of R-peak sample indices.
         """
-        ecg = self.generate()
-        if self.config.lead_type.lower() == "12lead":
-            lead_idx = LEAD_NAMES.index(lead_name) if lead_name in LEAD_NAMES else 1
-            ecg_lead = ecg[lead_idx]
-        elif self.config.lead_type.lower() == "vcg":
-            ecg_lead = ecg[1]  # Y component (similar to Lead II)
-        else:
-            ecg_lead = ecg
+        if lead_name is None:
+            is_single = self.config.lead_type.lower() == "single"
+            lead_name = self.config.lead_name if is_single else "II"
+        return detect_r_peaks(self.get_lead(lead_name), self.fs)
 
-        return detect_r_peaks(ecg_lead, self.fs)
-
-    def compute_hrv(self, lead_name: str = "II") -> Dict[str, float]:
+    def compute_hrv(self, lead_name: Optional[str] = None) -> Dict[str, float]:
         """
-        Detect R-peaks and compute HRV metrics.
+        Detect the R-peaks of the current realisation and compute HRV metrics.
 
         Parameters
         ----------
-        lead_name : str
-            Lead to use for R-peak detection.
+        lead_name : str, optional
+            Lead to use for R-peak detection, see `detect_peaks`.
 
         Returns
         -------
@@ -1927,7 +1813,10 @@ class ECGGenerator(BaseSignal):
 
     def get_lead(self, lead_name: str) -> np.ndarray:
         """
-        Generate and extract a single named ECG lead.
+        Return a single named ECG lead of the current realisation.
+
+        All 12 leads are available for every `lead_type`, since they are projections of
+        the same VCG.
 
         Parameters
         ----------
@@ -1947,18 +1836,12 @@ class ECGGenerator(BaseSignal):
         if lead_name not in LEAD_NAMES:
             raise ValueError(f"'{lead_name}' is not a valid lead name. Use: {LEAD_NAMES}")
 
-        # Generate 12-lead and extract
-        old_type = self.config.lead_type
-        self.config.lead_type = "12lead"
-        ecg_12 = self.generate()
-        self.config.lead_type = old_type
-
-        idx = LEAD_NAMES.index(lead_name)
-        return ecg_12[idx]
+        self.generate_cached()
+        return self._ecg_12[LEAD_NAMES.index(lead_name)].copy()
 
     def to_dataframe(self) -> "pd.DataFrame":
         """
-        Generate ECG and return as a pandas DataFrame.
+        Return the current realisation as a pandas DataFrame.
 
         Returns
         -------
@@ -1973,7 +1856,7 @@ class ECGGenerator(BaseSignal):
         except ImportError:
             raise ImportError("pandas is required for to_dataframe(). Install with: pip install pandas")
 
-        data = self.generate()
+        data = self.generate_cached()
         t = self.t
 
         if self.config.lead_type.lower() == "12lead":
@@ -2172,7 +2055,6 @@ def make_vfib(
     config = ECGConfig(
         fs=fs,
         duration_s=duration_s,
-        heart_rate=250.0,
         rhythm_type="vfib",
         lead_type=lead_type,
         seed=seed,
@@ -2416,16 +2298,16 @@ def batch_generate_rhythms(
     results: Dict[str, np.ndarray] = {}
     for i, rhythm in enumerate(rhythms):
         rng_seed = (seed + i) if seed is not None else None
-        config = ECGConfig(
-            fs=fs,
-            duration_s=duration_s,
-            heart_rate=heart_rate,
-            rhythm_type=rhythm,
-            lead_type=lead_type,
-            lead_name=lead_name,
-            seed=rng_seed,
-        )
         try:
+            config = ECGConfig(
+                fs=fs,
+                duration_s=duration_s,
+                heart_rate=heart_rate,
+                rhythm_type=rhythm,
+                lead_type=lead_type,
+                lead_name=lead_name,
+                seed=rng_seed,
+            )
             results[rhythm] = ECGGenerator(config).generate()
         except Exception as exc:
             warnings.warn(f"Failed to generate rhythm '{rhythm}': {exc}")
@@ -2550,9 +2432,9 @@ def segment_ecg_beats(
             valid_peaks.append(rp)
 
     if not beats:
-        return np.empty((0, beat_len)), np.array(valid_peaks)
+        return np.empty((0, beat_len)), np.array([], dtype=int)
 
-    return np.array(beats), np.array(valid_peaks)
+    return np.array(beats), np.array(valid_peaks, dtype=int)
 
 
 def average_beat_template(
@@ -2617,15 +2499,14 @@ def classify_rhythm_from_hrv(hrv_metrics: Dict[str, float]) -> str:
     sdnn = hrv_metrics.get("sdnn_ms", 0.0)
     pnn50 = hrv_metrics.get("pnn50", 0.0)
 
+    if hr <= 0.0:
+        return "unknown"  # Fewer than two beats were detected
+    if rmssd > 80.0 and sdnn > 60.0:
+        return "afib"  # Irregular at any rate
     if hr < 60.0:
         return "bradycardia"
-    elif hr > 100.0:
+    if hr > 100.0:
         return "tachycardia"
-    elif rmssd > 80.0 and sdnn > 60.0:
-        return "afib"
-    elif pnn50 > 30.0:
+    if pnn50 > 30.0:
         return "high_hrv"
-    elif 60.0 <= hr <= 100.0:
-        return "normal"
-    else:
-        return "unknown"
+    return "normal"

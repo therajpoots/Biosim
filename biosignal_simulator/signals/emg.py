@@ -59,17 +59,18 @@ References
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy import signal as sp_signal
-from scipy.interpolate import interp1d
 
 from biosignal_simulator.core.base import BaseSignal
 from biosignal_simulator.core.config import EMGConfig
-from biosignal_simulator.core.math_utils import normalize_to_rms
+from biosignal_simulator.core.math_utils import (
+    compute_rms, filter_white_noise, normalize_to_rms, slow_fluctuation, zero_phase_sosfilt
+)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -611,7 +612,7 @@ class MotorUnitSpikeTrainGenerator:
             Spike train signal array of shape (n_samples,).
         """
         fs = self.fs
-        n_samples = int(self.duration_s * fs)
+        n_samples = int(np.round(self.duration_s * fs))
         t = np.arange(n_samples) / fs
 
         firing_rate = firing_rate_override or params.firing_rate_hz
@@ -677,6 +678,7 @@ def build_emg_envelope(
     burst_rate_hz: float = 2.0,
     burst_duration_s: float = 0.2,
     burst_amplitude: float = 1.0,
+    rng: Optional[np.random.Generator] = None,
 ) -> np.ndarray:
     """
     Build a voluntary contraction envelope for surface EMG.
@@ -692,15 +694,20 @@ def build_emg_envelope(
         Envelope type: 'constant', 'ramp', 'burst', 'trapezoid', 'random',
         'sinusoidal', 'staircase'.
     contraction_level : float
-        Peak contraction level (0-1).
+        Peak contraction level (0-1). It scales every envelope type.
     ramp_duration_s : float
-        Duration of rise/fall ramp (seconds). Used for 'ramp' and 'trapezoid'.
+        Duration of rise/fall ramp (seconds). Used for 'ramp' and 'trapezoid', which
+        are the same shape: rise, plateau, fall.
     burst_rate_hz : float
-        Burst repetition rate (Hz). Used for 'burst'.
+        Repetition rate (Hz) of 'burst' and 'sinusoidal'; its integer part is the
+        number of steps of 'staircase' (at least 2).
     burst_duration_s : float
         Duration of each burst (seconds). Used for 'burst'.
     burst_amplitude : float
-        Peak amplitude of bursts. Used for 'burst'.
+        Additional scale factor of the bursts. Used for 'burst'.
+    rng : np.random.Generator, optional
+        Random generator of the 'random' envelope. Without it the result is not
+        reproducible.
 
     Returns
     -------
@@ -725,35 +732,10 @@ def build_emg_envelope(
     if env_type == "constant":
         envelope[:] = contraction_level
 
-    elif env_type == "ramp":
-        rd = ramp_duration_s
-        cl = contraction_level
-        if dur >= 2.0 * rd:
-            rise_m = t < rd
-            hold_m = (t >= rd) & (t < dur - rd)
-            fall_m = t >= dur - rd
-            envelope[rise_m] = cl * (t[rise_m] / rd)
-            envelope[hold_m] = cl
-            envelope[fall_m] = cl * ((dur - t[fall_m]) / rd)
-        else:
-            half = dur / 2.0
-            rise_m = t < half
-            fall_m = t >= half
-            envelope[rise_m] = cl * (t[rise_m] / half)
-            envelope[fall_m] = cl * ((dur - t[fall_m]) / half)
-
-    elif env_type == "trapezoid":
-        # Trapezoid: ramp up → sustained plateau → ramp down
-        rise_end = ramp_duration_s
-        fall_start = max(rise_end + 0.01, dur - ramp_duration_s)
-        rise_m = t < rise_end
-        hold_m = (t >= rise_end) & (t < fall_start)
-        fall_m = t >= fall_start
-        envelope[rise_m] = contraction_level * (t[rise_m] / rise_end)
-        envelope[hold_m] = contraction_level
-        dur_fall = dur - fall_start
-        if dur_fall > 0:
-            envelope[fall_m] = contraction_level * ((dur - t[fall_m]) / dur_fall)
+    elif env_type in ("ramp", "trapezoid"):
+        # Rise to a plateau and fall again; without a plateau if the record is too short
+        ramp = min(max(ramp_duration_s, 1e-9), max(dur / 2.0, 1e-9))
+        envelope = contraction_level * np.clip(np.minimum(t, dur - t) / ramp, 0.0, 1.0)
 
     elif env_type == "burst":
         if burst_rate_hz > 0.0:
@@ -763,29 +745,25 @@ def build_emg_envelope(
             if sigma_burst <= 0:
                 sigma_burst = 1e-6
             for center in centers:
-                envelope += burst_amplitude * np.exp(-0.5 * ((t - center) / sigma_burst) ** 2)
+                envelope += np.exp(-0.5 * ((t - center) / sigma_burst) ** 2)
+            envelope *= contraction_level * burst_amplitude
 
     elif env_type == "sinusoidal":
         # Sinusoidal oscillation of contraction level
-        f_env = burst_rate_hz  # Reuse burst_rate as oscillation frequency
-        envelope = contraction_level * (0.5 + 0.5 * np.sin(2.0 * np.pi * f_env * t))
+        envelope = contraction_level * (0.5 + 0.5 * np.sin(2.0 * np.pi * burst_rate_hz * t))
 
     elif env_type == "staircase":
         # Staircase: increasing steps of contraction
-        n_steps = max(2, int(burst_rate_hz))  # Reuse as step count
-        step_dur = dur / n_steps
-        for step in range(n_steps):
-            step_level = contraction_level * (step + 1) / n_steps
-            step_m = (t >= step * step_dur) & (t < (step + 1) * step_dur)
-            envelope[step_m] = step_level
+        n_steps = max(2, int(burst_rate_hz))
+        step = np.minimum((t / max(dur, 1e-9) * n_steps).astype(int), n_steps - 1)
+        envelope = contraction_level * (step + 1) / n_steps
 
     elif env_type == "random":
-        # Random voluntary contraction fluctuations (smoothed noise)
-        raw_noise = np.random.default_rng().normal(0.0, 0.25, size=len(t))
-        nyq = 0.5 / (t[1] - t[0]) if len(t) > 1 else 1.0
-        fc = min(2.0 / nyq, 0.9)
-        b, a = sp_signal.butter(2, fc, btype="lowpass")
-        smooth = sp_signal.filtfilt(b, a, raw_noise)
+        # Random voluntary contraction fluctuations: noise below 2 Hz with a spread of 0.25
+        if rng is None:
+            rng = np.random.default_rng()
+        fs = 1.0 / (t[1] - t[0]) if len(t) > 1 else 1.0
+        smooth = 0.25 * slow_fluctuation(rng, len(t), fs, cutoff_hz=2.0)
         envelope = contraction_level * np.clip(0.5 + smooth, 0.0, 1.0)
 
     else:
@@ -831,23 +809,22 @@ def get_emg_bandpass_params(
     Tuple[float, float]
         Adjusted (low, high) cutoff frequencies.
     """
-    nyq = 0.5 * fs
-
+    # The upper cutoff stays below the Nyquist frequency (0.5 fs)
     if pathology in {"neuropathic", "als", "peripheral_neuropathy"}:
         # Spectral shift down (giant MUAPs with long duration)
         low = max(10.0, fmin_hz * 0.65)
-        high = min(fmax_hz * 0.55, nyq * 0.45)
+        high = min(fmax_hz * 0.55, 0.45 * fs)
     elif pathology in {"myopathic", "muscular_dystrophy"}:
         # Spectral shift up (brief, high-frequency MUAPs)
         low = max(40.0, fmin_hz * 1.5)
-        high = min(fmax_hz * 1.35, nyq * 0.48)
+        high = min(fmax_hz * 1.35, 0.48 * fs)
     elif pathology == "fatigue":
         # Fatigue compresses spectrum toward low frequencies
         low = max(15.0, fmin_hz * 0.8)
-        high = min(fmax_hz * 0.65, nyq * 0.45)
+        high = min(fmax_hz * 0.65, 0.45 * fs)
     else:
         low = fmin_hz
-        high = min(fmax_hz, nyq * 0.48)
+        high = min(fmax_hz, 0.48 * fs)
 
     return max(1.0, low), max(low + 1.0, high)
 
@@ -931,6 +908,10 @@ class EMGGenerator(BaseSignal):
         np.ndarray
             EMG signal array of shape (n_samples,).
         """
+        return self._synthesize()
+
+    def _synthesize(self) -> np.ndarray:
+        """Draw one realisation of the configured EMG type."""
         emg_type = self.config.emg_type.lower()
         if emg_type == "intramuscular":
             return self._generate_iemg()
@@ -938,6 +919,20 @@ class EMGGenerator(BaseSignal):
             return self._generate_semg()
         else:
             raise ValueError(f"Unknown EMG type '{emg_type}'. Use 'surface' or 'intramuscular'.")
+
+    def _voluntary_envelope(self) -> np.ndarray:
+        """Contraction envelope of the configuration on the time axis of the signal."""
+        config = self.config
+        return build_emg_envelope(
+            t=self.t,
+            env_type=config.envelope_type.lower(),
+            contraction_level=config.contraction_level,
+            ramp_duration_s=config.ramp_duration_s,
+            burst_rate_hz=config.burst_rate_hz,
+            burst_duration_s=config.burst_duration_s,
+            burst_amplitude=config.burst_amplitude,
+            rng=self.rng,
+        )
 
     def _generate_iemg(self) -> np.ndarray:
         """
@@ -964,6 +959,7 @@ class EMGGenerator(BaseSignal):
             duration_s=self.duration_s,
             fs=self.fs,
         )
+        envelope = self._voluntary_envelope()
 
         # 1. Generate multiple motor unit spike trains
         n_units = params.n_motor_units
@@ -985,6 +981,9 @@ class EMGGenerator(BaseSignal):
 
             unit_signal = spike_gen.generate_spike_train(unit_params)
             signal += unit_signal
+
+        # The contraction envelope acts on voluntary activity, not on spontaneous discharges
+        signal *= envelope
 
         # 2. Inject spontaneous fibrillation potentials (denervation)
         if params.has_fibrillations:
@@ -1021,15 +1020,7 @@ class EMGGenerator(BaseSignal):
         pathology = self.config.pathology.lower()
 
         # 1. Build voluntary activation envelope
-        envelope = build_emg_envelope(
-            t=t,
-            env_type=self.config.envelope_type.lower(),
-            contraction_level=self.config.contraction_level,
-            ramp_duration_s=self.config.ramp_duration_s,
-            burst_rate_hz=self.config.burst_rate_hz,
-            burst_duration_s=self.config.burst_duration_s,
-            burst_amplitude=self.config.burst_amplitude,
-        )
+        envelope = self._voluntary_envelope()
 
         # 2. Apply pathology-specific envelope modulations
         envelope = self._apply_envelope_pathology_modulation(envelope, t, pathology)
@@ -1049,8 +1040,8 @@ class EMGGenerator(BaseSignal):
         high_n = min(high, nyq - 0.01) / nyq
 
         if low_n < high_n:
-            b, a = sp_signal.butter(4, [low_n, high_n], btype="bandpass")
-            filtered_noise = sp_signal.filtfilt(b, a, raw_noise)
+            sos = sp_signal.butter(4, [low_n, high_n], btype="bandpass", output="sos")
+            filtered_noise = filter_white_noise(sos, raw_noise)
         else:
             filtered_noise = raw_noise
 
@@ -1184,9 +1175,9 @@ class EMGGenerator(BaseSignal):
             half_w = 0.002  # ±2 ms
             start_idx = max(0, int((curr_t - half_w) * fs))
             end_idx = min(n_samples, int((curr_t + half_w) * fs))
-            t_local = t[start_idx:end_idx] - curr_t
-            fib = generate_muap_fibrillation(t_local, fib_amp_k)
-            signal[start_idx:end_idx] += fib
+            if start_idx < end_idx:  # At low sampling rates a potential can fall between two samples
+                t_local = t[start_idx:end_idx] - curr_t
+                signal[start_idx:end_idx] += generate_muap_fibrillation(t_local, fib_amp_k)
             curr_t += self.rng.normal(mean_isi, sigma_isi)
 
         return signal
@@ -1230,6 +1221,8 @@ class EMGGenerator(BaseSignal):
             half_w = (fasc_dur / 1000.0) * 2.5
             start_idx = max(0, int((t_f - half_w) * fs))
             end_idx = min(n_samples, int((t_f + half_w) * fs))
+            if start_idx >= end_idx:
+                continue
             t_local = t[start_idx:end_idx] - t_f
 
             fasc_val = generate_muap(t_local, fasc_amp, fasc_dur, shape, self.rng)
@@ -1246,7 +1239,9 @@ class EMGGenerator(BaseSignal):
         As fatigue develops, the median frequency of the EMG power spectrum
         decreases due to slowed muscle fiber conduction velocity and changes
         in motor unit recruitment. We model this by applying a time-varying
-        lowpass filter with decreasing cutoff over time.
+        lowpass filter whose cutoff falls from 220 Hz to 120 Hz over the record. With the
+        default band this lowers the median frequency from about 100 Hz to 60 Hz. The
+        local RMS value is kept, so only the spectrum changes.
 
         Parameters
         ----------
@@ -1261,31 +1256,27 @@ class EMGGenerator(BaseSignal):
             Fatigue-modulated EMG signal.
         """
         n_samples = len(emg)
-        t = np.arange(n_samples) / fs
-        result = np.zeros(n_samples)
-
-        # Process in overlapping windows with linearly decreasing cutoff
-        win_size = int(0.5 * fs)  # 500 ms windows
-        hop = win_size // 2
         nyq = 0.5 * fs
 
-        for i in range(0, n_samples - win_size, hop):
-            t_center = t[i + win_size // 2]
-            progress = t_center / max(self.duration_s, 1.0)
+        # Overlapping 500 ms windows, the last one flush with the end of the record
+        win_size = min(max(8, int(0.5 * fs)), n_samples)
+        starts = list(range(0, n_samples - win_size + 1, max(1, win_size // 2)))
+        if starts[-1] != n_samples - win_size:
+            starts.append(n_samples - win_size)
 
-            # Median frequency decreases from ~100 Hz to ~60 Hz
-            fcut = max(40.0, 100.0 - 40.0 * progress)
-            wn = min(fcut / nyq, 0.95)
-            b, a = sp_signal.butter(2, wn, btype="lowpass")
+        window = np.hanning(win_size + 2)[1:-1]  # Without the zeros at both ends
+        result = np.zeros(n_samples)
+        weight = np.zeros(n_samples)
+        for start in starts:
+            segment = slice(start, start + win_size)
+            progress = (start + 0.5 * win_size) / n_samples
+            cutoff = 220.0 - 100.0 * progress
+            sos = sp_signal.butter(2, min(cutoff / nyq, 0.95), btype="lowpass", output="sos")
+            filtered = normalize_to_rms(zero_phase_sosfilt(sos, emg[segment]), compute_rms(emg[segment]))
+            result[segment] += filtered * window
+            weight[segment] += window
 
-            win = emg[i:i + win_size]
-            filtered_win = sp_signal.lfilter(b, a, win)
-
-            # Window blending
-            window_fn = np.hanning(win_size)
-            result[i:i + win_size] += filtered_win * window_fn
-
-        return result
+        return result / weight
 
     def generate_high_density_semg(
         self, n_channels: int = 64, inter_electrode_distance_mm: float = 8.0
@@ -1294,58 +1285,51 @@ class EMGGenerator(BaseSignal):
         Generate a high-density sEMG array (HD-EMG).
 
         High-density EMG uses a 2D grid of electrodes (e.g., 8×8 = 64 electrodes)
-        placed over the muscle. Signals are spatially correlated based on inter-
-        electrode distance.
+        placed over the muscle. The correlation of two channels falls with the distance
+        d of their electrodes as exp(-d / 25 mm); all channels have the same amplitude.
 
         Parameters
         ----------
         n_channels : int
-            Number of electrodes. Default: 64.
+            Number of electrodes, arranged row by row in a square grid. Default: 64.
         inter_electrode_distance_mm : float
             Distance between adjacent electrodes (mm). Default: 8 mm.
 
         Returns
         -------
         np.ndarray
-            HD-EMG array of shape (n_channels, n_samples).
+            HD-EMG array of shape (n_channels, n_samples). Channel 0 is the current
+            single-channel realisation of the generator.
         """
-        # Generate base single-channel EMG
-        base_emg = self.generate()
+        n_columns = int(np.ceil(np.sqrt(n_channels)))
+        grid = np.column_stack(np.divmod(np.arange(n_channels), n_columns))
+        distance_mm = inter_electrode_distance_mm * np.linalg.norm(grid[:, None] - grid[None, :], axis=2)
+        correlation = np.exp(-distance_mm / 25.0)
 
-        # Build spatially correlated version using exponential distance decay
-        channels = np.zeros((n_channels, len(base_emg)))
-
-        # Correlation decays exponentially with distance
-        # λ = decay constant (spatial) — typically ~20-40 mm for muscle EMG
-        lambda_mm = 25.0
-        for c in range(n_channels):
-            dist_mm = c * inter_electrode_distance_mm
-            correlation = np.exp(-dist_mm / lambda_mm)
-
-            # Individual noise per channel (uncorrelated component)
-            noise = self.rng.normal(0.0, self.config.amplitude_uv * 0.15, size=len(base_emg))
-
-            channels[c] = correlation * base_emg + np.sqrt(1.0 - correlation ** 2) * noise
-
-        return channels
+        # Independent realisations of the same muscle, mixed to the wanted correlation
+        sources = [self.generate_cached()]
+        sources += [self._synthesize() for _ in range(n_channels - 1)]
+        mixing = np.linalg.cholesky(correlation + 1e-9 * np.eye(n_channels))
+        return mixing @ np.array(sources)
 
     def compute_emg_features(self) -> Dict[str, float]:
         """
-        Compute standard EMG feature metrics on the generated signal.
+        Compute standard EMG feature metrics of the current realisation.
 
         Returns
         -------
         Dict[str, float]
             Dictionary containing:
             - 'rms_uv': RMS amplitude
-            - 'mean_abs_value': Mean absolute value (MAV)
-            - 'zero_crossing_rate': ZCR per second
+            - 'mean_abs_value_uv': Mean absolute value (MAV)
             - 'waveform_length': Total waveform length (sum of abs differences)
+            - 'zero_crossing_rate_hz': Zero crossings per second
+            - 'slope_sign_changes_hz': Slope sign changes (SSC) per second
             - 'median_freq_hz': Median frequency from PSD
             - 'mean_freq_hz': Mean (centroid) frequency from PSD
-            - 'slope_sign_changes': SSC per second
+            - 'pathology': Name of the configured pathology
         """
-        emg = self.generate()
+        emg = self.generate_cached()
         fs = self.fs
         n = len(emg)
 
@@ -1363,7 +1347,7 @@ class EMGGenerator(BaseSignal):
         ssc_rate = float(ssc / self.duration_s)
 
         # PSD (Welch)
-        nperseg = min(256, n // 4)
+        nperseg = min(256, max(n // 4, 8), n)
         freqs, psd = sp_signal.welch(emg, fs=fs, nperseg=nperseg)
         total_power = np.sum(psd)
 
@@ -1662,11 +1646,11 @@ def batch_generate_emg_pathologies(
     results: Dict[str, np.ndarray] = {}
     for i, path in enumerate(pathologies):
         rng_seed = (seed + i) if seed is not None else None
-        config = EMGConfig(
-            fs=fs, duration_s=duration_s, emg_type=emg_type,
-            pathology=path, amplitude_uv=amplitude_uv, seed=rng_seed,
-        )
         try:
+            config = EMGConfig(
+                fs=fs, duration_s=duration_s, emg_type=emg_type,
+                pathology=path, amplitude_uv=amplitude_uv, seed=rng_seed,
+            )
             results[path] = EMGGenerator(config).generate()
         except Exception as exc:
             warnings.warn(f"Failed to generate EMG pathology '{path}': {exc}")

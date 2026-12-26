@@ -57,15 +57,16 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, Union
+from enum import Enum
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy import signal as sp_signal
-from scipy.interpolate import interp1d
+from scipy.ndimage import uniform_filter1d
 
 from biosignal_simulator.core.base import BaseSignal
 from biosignal_simulator.core.config import RespConfig
-from biosignal_simulator.core.math_utils import normalize_to_rms
+from biosignal_simulator.core.math_utils import normalize_to_rms, slow_fluctuation, zero_phase_sosfilt
 from biosignal_simulator.utils.validation import validate_config
 
 
@@ -73,7 +74,7 @@ from biosignal_simulator.utils.validation import validate_config
 # Respiratory Pattern Definitions
 # ──────────────────────────────────────────────────────────────────────────────
 
-class BreathingPattern(str):
+class BreathingPattern(str, Enum):
     """Supported respiratory pattern names."""
     EUPNEA = "eupnea"
     NORMAL = "normal"
@@ -143,12 +144,18 @@ def generate_single_breath_template(
     pause_fraction : float
         Fraction of cycle occupied by end-expiratory pause.
     waveform_type : str
-        Template type: 'harmonic', 'sigmoid', 'triangular', 'sinusoidal'.
+        Template type:
+        - 'harmonic': sine with a phase-shifted second harmonic, from -amplitude to
+          +amplitude. Its shape is fixed; `ie_ratio` and `pause_fraction` have no effect.
+        - 'sigmoid': steep rise and fall between -amplitude and +amplitude
+        - 'volume': smooth rise and fall between 0 and amplitude (lung volume)
+        - 'triangular': linear rise and fall between 0 and amplitude
+        - 'sinusoidal': pure sine
 
     Returns
     -------
     np.ndarray
-        Breath waveform values (positive = inspiration, negative = expiration).
+        Breath waveform values; they rise during inspiration and fall during expiration.
     """
     T = cycle_duration_s
     if T <= 0:
@@ -171,36 +178,36 @@ def generate_single_breath_template(
 
     if waveform_type == "harmonic":
         # Harmonic synthesis: primary sine + second harmonic (asymmetric)
-        # Phase offset places peak at ~30% of cycle (faster rise)
-        phase = 2.0 * np.pi * (t_local / T)
-        phi_shift = -np.pi * 0.5  # Phase offset to align peak
-        k = 0.35  # Harmonic coefficient (controls asymmetry)
-        raw = np.sin(phase + phi_shift) + k * np.sin(2.0 * (phase + phi_shift) - np.pi * 0.6)
-        # Normalize to [-1, 1]
-        raw_range = np.max(raw) - np.min(raw)
-        if raw_range > 0:
-            raw = 2.0 * (raw - np.min(raw)) / raw_range - 1.0
-        result = amplitude * raw
+        def harmonic(phase: np.ndarray) -> np.ndarray:
+            shifted = phase - np.pi * 0.5
+            return np.sin(shifted) + 0.35 * np.sin(2.0 * shifted - np.pi * 0.6)
+
+        # Normalize to [-1, 1] over the whole cycle, so a breath that is cut off at the
+        # end of the record keeps its size
+        full_cycle = harmonic(np.linspace(0.0, 2.0 * np.pi, 721))
+        low, high = np.min(full_cycle), np.max(full_cycle)
+        result = amplitude * (2.0 * (harmonic(2.0 * np.pi * t_local / T) - low) / (high - low) - 1.0)
+
+    elif waveform_type == "volume":
+        # Lung volume above the end-expiratory level: smooth rise, smooth fall, pause at 0
+        rising = t_local < t_insp_end
+        falling = ~rising & (t_local < t_exp_end)
+        result[rising] = 0.5 * (1.0 - np.cos(np.pi * t_local[rising] / max(t_insp_end, 1e-9)))
+        progress = (t_local[falling] - t_exp_start) / max(t_exp_end - t_exp_start, 1e-9)
+        result[falling] = 0.5 * (1.0 + np.cos(np.pi * progress))
+        result *= amplitude
 
     elif waveform_type == "sigmoid":
         # Sigmoid-based: sharp inspiration, slower expiration
-        for i, t_i in enumerate(t_local):
-            if t_i < t_insp_end:
-                # Inspiration: sigmoid ramp from 0 to 1
-                progress = t_i / max(t_insp_end, 1e-9)
-                result[i] = amplitude * (1.0 / (1.0 + np.exp(-10.0 * (progress - 0.5))))
-            elif t_i < t_exp_end:
-                # Expiration: reverse sigmoid from 1 to 0
-                progress = (t_i - t_exp_start) / max(t_exp_end - t_exp_start, 1e-9)
-                result[i] = amplitude * (1.0 - 1.0 / (1.0 + np.exp(-10.0 * (progress - 0.5))))
-            else:
-                # Pause at baseline
-                result[i] = 0.0
-        # Scale to [0, 1] convention
-        result -= np.min(result)
-        if np.max(result) > 0:
-            result = result / np.max(result) * amplitude
-        result = result * 2.0 - amplitude  # Center around 0
+        def sigmoid_step(progress: np.ndarray) -> np.ndarray:
+            """Sigmoid ramp from exactly 0 to exactly 1 for a progress of 0 to 1."""
+            return 0.5 + 0.5 * np.tanh(5.0 * (progress - 0.5)) / np.tanh(2.5)
+
+        rising = t_local < t_insp_end
+        falling = ~rising & (t_local < t_exp_end)
+        result[rising] = sigmoid_step(t_local[rising] / max(t_insp_end, 1e-9))
+        result[falling] = 1.0 - sigmoid_step((t_local[falling] - t_exp_start) / max(t_exp_end - t_exp_start, 1e-9))
+        result = amplitude * (2.0 * result - 1.0)  # Center around 0
 
     elif waveform_type == "triangular":
         # Triangular: linear ramp up, linear ramp down
@@ -255,6 +262,21 @@ class BreathCycleGenerator:
         self.resp_rate_hz = resp_rate_hz
         self.mean_cycle = 1.0 / max(resp_rate_hz, 0.05)
         self.duration_s = duration_s
+
+    def _keep_rate_in_range(
+        self,
+        fallback_bpm: float,
+        lowest_bpm: float = 0.0,
+        highest_bpm: float = np.inf,
+    ) -> None:
+        """
+        Replace the breathing rate by `fallback_bpm` unless it lies between the two limits.
+
+        Some patterns are defined by their rate, e.g. tachypnea by more than 20 breaths
+        per minute, and keep it also with the default rate of 15 breaths per minute.
+        """
+        if not lowest_bpm < 60.0 / self.mean_cycle < highest_bpm:
+            self.mean_cycle = 60.0 / fallback_bpm
 
     def _sample_cycle_duration(
         self, variability_frac: float = 0.10
@@ -317,6 +339,7 @@ class BreathCycleGenerator:
             Tachypneic breath events.
         """
         # Tachypnea: short cycles, reduced tidal volume
+        self._keep_rate_in_range(lowest_bpm=20.0, fallback_bpm=25.0)
         breaths: List[RespBreath] = []
         curr_t = 0.0
 
@@ -330,6 +353,51 @@ class BreathCycleGenerator:
                 amplitude=amp,
                 has_pause=False,
                 pause_duration_s=0.0,
+            ))
+            curr_t += cycle_dur
+
+        return breaths
+
+    def generate_bradypnea(self) -> List[RespBreath]:
+        """
+        Generate bradypneic breathing (< 12 breaths/min, normal depth).
+
+        Returns
+        -------
+        List[RespBreath]
+            Bradypneic breath events.
+        """
+        self._keep_rate_in_range(highest_bpm=12.0, fallback_bpm=8.0)
+        return self._generate_slow_breaths(lowest_amplitude=0.8, highest_amplitude=1.2)
+
+    def generate_hypoventilation(self) -> List[RespBreath]:
+        """
+        Generate hypoventilation (< 12 breaths/min, shallow).
+
+        Returns
+        -------
+        List[RespBreath]
+            Hypoventilation breath events.
+        """
+        self._keep_rate_in_range(highest_bpm=12.0, fallback_bpm=8.0)
+        return self._generate_slow_breaths(lowest_amplitude=0.3, highest_amplitude=0.6)
+
+    def _generate_slow_breaths(
+        self, lowest_amplitude: float, highest_amplitude: float
+    ) -> List[RespBreath]:
+        """Regular breaths with a long end-expiratory pause."""
+        breaths: List[RespBreath] = []
+        curr_t = 0.0
+
+        while curr_t < self.duration_s + 1.0:
+            cycle_dur = self._sample_cycle_duration(0.10)
+            breaths.append(RespBreath(
+                onset_s=curr_t,
+                cycle_duration_s=cycle_dur,
+                ie_ratio=self.rng.uniform(0.28, 0.36),
+                amplitude=self.rng.uniform(lowest_amplitude, highest_amplitude),
+                has_pause=True,
+                pause_duration_s=cycle_dur * self.rng.uniform(0.15, 0.25),
             ))
             curr_t += cycle_dur
 
@@ -352,15 +420,8 @@ class BreathCycleGenerator:
         breaths: List[RespBreath] = []
         curr_t = 0.0
 
-        while curr_t < self.duration_s + 2.0:
-            # Apneic pause: 10-30 s
-            apnea_dur = self.rng.uniform(10.0, 25.0)
-            curr_t += apnea_dur
-
-            if curr_t >= self.duration_s:
-                break
-
-            # Crescendo phase: 5-12 breaths with increasing amplitude
+        while curr_t < self.duration_s:
+            # Crescendo-decrescendo phase of 6-13 breaths
             n_cs_breaths = self.rng.integers(5, 13)
             amps = np.concatenate([
                 np.linspace(0.2, 1.5, n_cs_breaths // 2 + 1),
@@ -382,6 +443,9 @@ class BreathCycleGenerator:
                 if curr_t >= self.duration_s:
                     break
 
+            # Apneic pause before the next cycle
+            curr_t += self.rng.uniform(10.0, 25.0)
+
         return breaths
 
     def generate_kussmaul(self) -> List[RespBreath]:
@@ -396,6 +460,7 @@ class BreathCycleGenerator:
         List[RespBreath]
             Kussmaul breath events.
         """
+        self._keep_rate_in_range(lowest_bpm=20.0, fallback_bpm=25.0)
         breaths: List[RespBreath] = []
         curr_t = 0.0
 
@@ -467,6 +532,7 @@ class BreathCycleGenerator:
         List[RespBreath]
             Hyperventilation breath events.
         """
+        self._keep_rate_in_range(lowest_bpm=20.0, fallback_bpm=25.0)
         breaths: List[RespBreath] = []
         curr_t = 0.0
 
@@ -505,11 +571,15 @@ class BreathCycleGenerator:
         List[RespBreath]
             Modified breath events with apneas inserted.
         """
+        onset = breaths[0].onset_s if breaths else 0.0
         for breath in breaths:
             if self.rng.random() < apnea_rate:
                 # Apnea: no airflow for a prolonged period
                 breath.amplitude = 0.0
                 breath.cycle_duration_s = self.rng.uniform(10.0, 30.0)
+            # Breathing resumes after the pause: later breaths move back in time
+            breath.onset_s = onset
+            onset += breath.cycle_duration_s
 
         return breaths
 
@@ -538,25 +608,31 @@ def compute_respiratory_features(resp: np.ndarray, fs: float) -> Dict[str, float
         - 'mean_amplitude': Mean peak-to-trough amplitude
         - 'amplitude_cv': Coefficient of variation of breath amplitude
         - 'spectral_entropy': Entropy of PSD
-        - 'ie_ratio_estimate': Estimated I:E ratio
+        - 'ie_ratio_estimate': Rough I:E ratio, the time above zero relative to the
+          time below zero
     """
     n = len(resp)
-    nperseg = min(512, n // 4)
 
-    freqs, psd = sp_signal.welch(resp, fs=fs, nperseg=nperseg)
-
-    # Find dominant respiratory frequency (0.05-1.0 Hz)
-    resp_mask = (freqs >= 0.05) & (freqs <= 1.0)
-    if not np.any(resp_mask):
-        dom_freq = 0.25
+    # Dominant respiratory frequency (0.05-2.0 Hz) from 60 s segments, refined between
+    # the frequency bins by a parabola through the logarithmic peak
+    freqs, psd = sp_signal.welch(resp, fs=fs, nperseg=min(n, max(8, int(60.0 * fs))))
+    resp_bins = np.flatnonzero((freqs >= 0.05) & (freqs <= 2.0))
+    if len(resp_bins) == 0 or not np.any(psd[resp_bins] > 0.0):
+        dom_freq = 0.0
     else:
-        dom_idx = np.argmax(psd[resp_mask]) + np.where(resp_mask)[0][0]
+        dom_idx = resp_bins[np.argmax(psd[resp_bins])]
         dom_freq = float(freqs[dom_idx])
+        if 1 < dom_idx < len(psd) - 1 and np.all(psd[dom_idx - 1:dom_idx + 2] > 0.0):
+            left, centre, right = np.log(psd[dom_idx - 1:dom_idx + 2])
+            curvature = left - 2.0 * centre + right
+            if curvature < 0.0:
+                dom_freq += float(0.5 * (left - right) / curvature * (freqs[1] - freqs[0]))
 
     # Peak detection
     min_dist = max(1, int(0.5 * fs))
-    peaks, _ = sp_signal.find_peaks(resp, distance=min_dist, prominence=0.05 * np.std(resp))
-    troughs, _ = sp_signal.find_peaks(-resp, distance=min_dist, prominence=0.05 * np.std(resp))
+    prominence = max(0.05 * np.std(resp), 1e-12)
+    peaks, _ = sp_signal.find_peaks(resp, distance=min_dist, prominence=prominence)
+    troughs, _ = sp_signal.find_peaks(-resp, distance=min_dist, prominence=prominence)
 
     if len(peaks) > 1 and len(troughs) > 0:
         peak_amps = resp[peaks]
@@ -568,6 +644,7 @@ def compute_respiratory_features(resp: np.ndarray, fs: float) -> Dict[str, float
         amp_cv = 0.0
 
     # Spectral entropy
+    _, psd = sp_signal.welch(resp, fs=fs, nperseg=min(512, max(8, n // 4), n))
     psd_norm = psd / (np.sum(psd) + 1e-12)
     psd_pos = psd_norm[psd_norm > 0]
     spectral_entropy = float(-np.sum(psd_pos * np.log2(psd_pos)))
@@ -575,7 +652,7 @@ def compute_respiratory_features(resp: np.ndarray, fs: float) -> Dict[str, float
     # I:E ratio estimation (rough: positive vs negative half-cycle lengths)
     positive_samples = np.sum(resp > 0)
     negative_samples = np.sum(resp < 0)
-    ie_ratio_est = positive_samples / max(negative_samples, 1)
+    ie_ratio_est = float(positive_samples / max(negative_samples, 1))
 
     return {
         "dominant_freq_hz": dom_freq,
@@ -596,6 +673,9 @@ def detect_apnea_events(
     """
     Detect apnea events in a respiratory signal.
 
+    The breathing movement is measured as the standard deviation in a sliding 4 s
+    window, so the detection does not depend on the offset of the signal.
+
     Parameters
     ----------
     resp : np.ndarray
@@ -605,7 +685,7 @@ def detect_apnea_events(
     min_apnea_duration_s : float
         Minimum apnea duration to detect (seconds). Default: 10 s.
     amplitude_threshold : float
-        Fraction of max amplitude below which is considered apnea.
+        Fraction of the largest breathing movement below which is considered apnea.
 
     Returns
     -------
@@ -614,37 +694,34 @@ def detect_apnea_events(
         - 'onset_s': Start time (seconds)
         - 'offset_s': End time (seconds)
         - 'duration_s': Duration (seconds)
+
+        A record without any movement counts as one apnea over its whole length.
     """
     n = len(resp)
-    envelope = np.abs(resp)
+    if n == 0:
+        return []
 
-    # Smooth envelope
-    win = max(1, int(1.0 * fs))
-    kernel = np.ones(win) / win
-    smooth_env = np.convolve(envelope, kernel, mode="same")
+    half_window = max(1, int(2.0 * fs))
+    centred = np.asarray(resp, dtype=np.float64) - np.mean(resp)
+    window = 2 * half_window + 1
+    local_mean = uniform_filter1d(centred, window, mode="nearest")
+    local_power = uniform_filter1d(centred ** 2, window, mode="nearest")
+    movement = np.sqrt(np.clip(local_power - local_mean ** 2, 0.0, None))
+    is_quiet = movement <= amplitude_threshold * np.max(movement)
 
-    threshold = amplitude_threshold * np.max(smooth_env)
-    below_thresh = smooth_env < threshold
-
-    min_samples = int(min_apnea_duration_s * fs)
+    # A window is quiet only if it lies completely inside the apnea, so the event
+    # reaches half a window further on both sides
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], is_quiet.astype(int), [0]))))
     apneas = []
-    i = 0
-
-    while i < n:
-        if below_thresh[i]:
-            j = i
-            while j < n and below_thresh[j]:
-                j += 1
-            if (j - i) >= min_samples:
-                apneas.append({
-                    "onset_s": i / fs,
-                    "offset_s": j / fs,
-                    "duration_s": (j - i) / fs,
-                })
-            i = j
-        else:
-            i += 1
-
+    for start, stop in zip(edges[::2], edges[1::2]):
+        onset = max(0, int(start) - half_window)
+        offset = min(n, int(stop) + half_window)
+        if (offset - onset) >= min_apnea_duration_s * fs:
+            apneas.append({
+                "onset_s": onset / fs,
+                "offset_s": offset / fs,
+                "duration_s": (offset - onset) / fs,
+            })
     return apneas
 
 
@@ -719,13 +796,10 @@ class RespGenerator(BaseSignal):
         Uses harmonic synthesis with phase noise for the default case.
         For named patterns, uses the BreathCycleGenerator with beat-by-beat rendering.
         """
-        config = self.config
-        pattern = getattr(config, "pattern", "normal").lower()
-
+        pattern = self.config.pattern.lower()
         if pattern in {"normal", "eupnea", "default"}:
             return self._generate_harmonic()
-        else:
-            return self._generate_pattern(pattern)
+        return self._generate_pattern(pattern)
 
     def _generate_harmonic(self) -> np.ndarray:
         """
@@ -744,20 +818,8 @@ class RespGenerator(BaseSignal):
         t = self.t
         config = self.config
 
-        # Phase noise (frequency jitter)
-        raw_phase_noise = self.rng.normal(0.0, 1.0, size=n_samples)
-        nyq = 0.5 * fs
-        fc = 0.02  # 0.02 Hz — very slow phase drift
-        fc_norm = min(fc / nyq, 0.9)
-        b, a = sp_signal.butter(2, fc_norm, btype="lowpass")
-        phase_noise = sp_signal.filtfilt(b, a, raw_phase_noise)
-
-        # Scale to desired std
-        std_val = np.std(phase_noise)
-        if std_val > 1e-12:
-            phase_noise = (phase_noise / std_val) * config.phase_noise_std
-        else:
-            phase_noise = np.zeros(n_samples)
+        # Phase noise (frequency jitter): very slow drift below 0.02 Hz
+        phase_noise = config.phase_noise_std * slow_fluctuation(self.rng, n_samples, fs, cutoff_hz=0.02)
 
         # Compute instantaneous phase
         f = config.resp_rate_hz
@@ -788,7 +850,6 @@ class RespGenerator(BaseSignal):
         """
         config = self.config
         n_samples = self.n_samples
-        fs = self.fs
         t = self.t
 
         resp_rate_hz = config.resp_rate_hz
@@ -799,10 +860,14 @@ class RespGenerator(BaseSignal):
         )
 
         # Generate breath cycle sequence
-        if pattern in {"eupnea", "normal"}:
+        if pattern == "eupnea":
             breaths = cycle_gen.generate_eupnea()
         elif pattern == "tachypnea":
             breaths = cycle_gen.generate_tachypnea()
+        elif pattern == "bradypnea":
+            breaths = cycle_gen.generate_bradypnea()
+        elif pattern == "hypoventilation":
+            breaths = cycle_gen.generate_hypoventilation()
         elif pattern == "cheyne_stokes":
             breaths = cycle_gen.generate_cheyne_stokes()
         elif pattern == "kussmaul":
@@ -815,17 +880,17 @@ class RespGenerator(BaseSignal):
             breaths = cycle_gen.generate_eupnea()
             breaths = cycle_gen.generate_apnea_events(breaths, apnea_rate=0.30)
         else:
-            warnings.warn(f"Unknown pattern '{pattern}'. Using harmonic default.")
-            return self._generate_harmonic()
+            raise ValueError(f"Unknown breathing pattern '{pattern}'.")
 
         # Render breath sequence to signal
         resp = self._render_breaths(breaths, t)
 
-        # Add phase noise for realism
-        phase_noise_arr = self.rng.normal(0.0, config.phase_noise_std * 0.3, size=n_samples)
-        resp += phase_noise_arr
-
-        return normalize_to_rms(resp, config.amplitude)
+        # Measurement noise relative to the RMS value, which is the same for shallow breathing
+        noise = self.rng.normal(0.0, config.phase_noise_std * 0.3, size=n_samples)
+        if not np.any(resp):
+            return config.amplitude * noise  # No breath within a short record
+        resp = normalize_to_rms(resp - np.mean(resp), 1.0) + noise
+        return normalize_to_rms(resp - np.mean(resp), config.amplitude)
 
     def _render_breaths(
         self, breaths: List[RespBreath], t: np.ndarray
@@ -845,9 +910,7 @@ class RespGenerator(BaseSignal):
         np.ndarray
             Rendered respiratory signal.
         """
-        n_samples = len(t)
-        fs = self.fs
-        resp = np.zeros(n_samples)
+        resp = np.zeros(len(t))
 
         for breath in breaths:
             onset = breath.onset_s
@@ -859,25 +922,21 @@ class RespGenerator(BaseSignal):
             if amp <= 0.0:
                 continue  # Apnea: zero amplitude → no contribution
 
-            # Sample indices for this breath
-            start_idx = max(0, int(onset * fs))
-            end_idx = min(n_samples, int((onset + cycle_dur) * fs) + 1)
-
+            # Samples of this breath; the next breath starts with the following sample
+            start_idx, end_idx = np.searchsorted(t, [onset, onset + cycle_dur])
             if start_idx >= end_idx:
                 continue
 
-            t_local = t[start_idx:end_idx] - onset
-
-            wave = generate_single_breath_template(
-                t_local=t_local,
+            # Lung volume starts and ends at the resting level, so breaths of different
+            # depth and apneas follow each other without a jump
+            resp[start_idx:end_idx] = generate_single_breath_template(
+                t_local=t[start_idx:end_idx] - onset,
                 cycle_duration_s=cycle_dur,
                 ie_ratio=breath.ie_ratio,
-                amplitude=amp,
+                amplitude=2.0 * amp,
                 pause_fraction=breath.pause_duration_s / max(cycle_dur, 1e-6),
-                waveform_type="harmonic",
+                waveform_type="volume",
             )
-
-            resp[start_idx:end_idx] += wave
 
         return resp
 
@@ -900,7 +959,7 @@ class RespGenerator(BaseSignal):
         Tuple[np.ndarray, np.ndarray]
             (resp_signal, rr_intervals_s) — respiratory signal and RSA-modulated RR intervals.
         """
-        resp = self._generate_harmonic()
+        resp = self.generate()
         t = self.t
 
         # Mean RR interval
@@ -917,8 +976,8 @@ class RespGenerator(BaseSignal):
         # Smooth modulation (RSA is low-frequency)
         nyq = 0.5 / (t[1] - t[0]) if len(t) > 1 else 1.0
         fc = min(self.config.resp_rate_hz * 2.0 / nyq, 0.9)
-        b, a = sp_signal.butter(2, fc, btype="lowpass")
-        rr_modulation = sp_signal.filtfilt(b, a, rr_modulation)
+        sos = sp_signal.butter(2, fc, btype="lowpass", output="sos")
+        rr_modulation = zero_phase_sosfilt(sos, rr_modulation)
 
         # Generate RR intervals with RSA
         rr_at_time = mean_rr + rr_modulation
@@ -929,7 +988,7 @@ class RespGenerator(BaseSignal):
         while curr_t < self.duration_s:
             idx = min(int(curr_t * self.fs), len(rr_at_time) - 1)
             rr = rr_at_time[idx] + self.rng.normal(0.0, 0.01)
-            rr = max(0.3, rr)
+            rr = max(0.5 * mean_rr, rr)
             beat_times.append(curr_t)
             curr_t += rr
 
@@ -946,7 +1005,7 @@ class RespGenerator(BaseSignal):
         Dict[str, float]
             Respiratory feature dictionary.
         """
-        return compute_respiratory_features(self.generate(), self.fs)
+        return compute_respiratory_features(self.generate_cached(), self.fs)
 
     def detect_apneas(
         self, min_duration_s: float = 10.0
@@ -964,8 +1023,7 @@ class RespGenerator(BaseSignal):
         List[Dict[str, float]]
             List of detected apnea events.
         """
-        resp = self.generate()
-        return detect_apnea_events(resp, self.fs, min_apnea_duration_s=min_duration_s)
+        return detect_apnea_events(self.generate_cached(), self.fs, min_apnea_duration_s=min_duration_s)
 
     def summary(self) -> Dict[str, Any]:
         """
@@ -982,7 +1040,7 @@ class RespGenerator(BaseSignal):
             "amplitude": self.config.amplitude,
             "harmonic_k": self.config.harmonic_k,
             "phase_noise_std": self.config.phase_noise_std,
-            "pattern": getattr(self.config, "pattern", "normal"),
+            "pattern": self.config.pattern,
             "fs_hz": self.fs,
             "duration_s": self.duration_s,
             "n_samples": self.n_samples,
@@ -1051,9 +1109,8 @@ def make_resp_cheyne_stokes(
     """
     config = RespConfig(
         fs=fs, duration_s=duration_s, resp_rate_hz=resp_rate_hz, seed=seed,
+        pattern="cheyne_stokes",
     )
-    # Inject pattern attribute
-    config.pattern = "cheyne_stokes"
     return RespGenerator(config).generate()
 
 
@@ -1084,8 +1141,8 @@ def make_resp_hyperventilation(
     """
     config = RespConfig(
         fs=fs, duration_s=duration_s, resp_rate_hz=resp_rate_hz, seed=seed,
+        pattern="hyperventilation",
     )
-    config.pattern = "hyperventilation"
     return RespGenerator(config).generate()
 
 
@@ -1126,11 +1183,11 @@ def batch_generate_resp_patterns(
     results: Dict[str, np.ndarray] = {}
     for i, pattern in enumerate(patterns):
         rng_seed = (seed + i) if seed is not None else None
-        config = RespConfig(
-            fs=fs, duration_s=duration_s, resp_rate_hz=resp_rate_hz, seed=rng_seed,
-        )
-        config.pattern = pattern
         try:
+            config = RespConfig(
+                fs=fs, duration_s=duration_s, resp_rate_hz=resp_rate_hz, seed=rng_seed,
+                pattern=pattern,
+            )
             results[pattern] = RespGenerator(config).generate()
         except Exception as exc:
             warnings.warn(f"Failed to generate pattern '{pattern}': {exc}")

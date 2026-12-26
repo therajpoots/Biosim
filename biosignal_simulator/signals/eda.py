@@ -52,17 +52,14 @@ References
 
 from __future__ import annotations
 
-import warnings
-from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 from scipy import signal as sp_signal
-from scipy.interpolate import interp1d
 
 from biosignal_simulator.core.base import BaseSignal
 from biosignal_simulator.core.config import EDAConfig
-from biosignal_simulator.core.math_utils import normalize_to_rms
+from biosignal_simulator.core.math_utils import filter_white_noise, zero_phase_sosfilt
 from biosignal_simulator.utils.validation import validate_config
 
 
@@ -189,10 +186,11 @@ def generate_tonic_scl(
     Generate the Skin Conductance Level (SCL) tonic component.
 
     The SCL represents the slowly varying background conductance level.
-    It is modeled as a combination of:
-    - A random walk process (low-frequency noise)
-    - A linear drift (reflecting sustained autonomic changes)
-    - A low-frequency sinusoidal oscillation (ultradian rhythms)
+    `drift_type` selects its course around `scl_amplitude`:
+    - 'random_walk': smooth random walk with a spread of 15 % plus the linear drift
+    - 'linear': linear drift only (sustained autonomic changes)
+    - 'sinusoidal': slow oscillation of 20 % (ultradian rhythms) plus the linear drift
+    - 'constant': no variation
 
     Parameters
     ----------
@@ -224,8 +222,8 @@ def generate_tonic_scl(
     nyq = 0.5 * fs
     fc = 0.05  # 0.05 Hz — very slow variations
     fc_norm = min(fc / nyq, 0.9)
-    b, a = sp_signal.butter(2, fc_norm, btype="lowpass")
-    filtered_noise = sp_signal.filtfilt(b, a, raw_noise)
+    sos = sp_signal.butter(2, fc_norm, btype="lowpass", output="sos")
+    filtered_noise = filter_white_noise(sos, raw_noise)
 
     if drift_type == "random_walk":
         # Cumulative sum to create a random walk
@@ -252,7 +250,9 @@ def generate_tonic_scl(
         scl = np.full(n_samples, scl_amplitude)
 
     else:
-        scl = scl_amplitude + drift_rate * t
+        raise ValueError(
+            f"Unknown drift_type '{drift_type}'. Use 'random_walk', 'linear', 'sinusoidal' or 'constant'."
+        )
 
     # Ensure physiological positivity (SCL must be > 0)
     scl = np.clip(scl, 0.05, None)
@@ -347,8 +347,8 @@ def decompose_eda(
     nyq = 0.5 * fs
     fc = 0.05  # Hz
     fc_norm = min(fc / nyq, 0.9)
-    b, a = sp_signal.butter(2, fc_norm, btype="lowpass")
-    tonic = sp_signal.filtfilt(b, a, eda)
+    sos = sp_signal.butter(2, fc_norm, btype="lowpass", output="sos")
+    tonic = zero_phase_sosfilt(sos, eda)
     phasic = eda - tonic
     return tonic, phasic
 
@@ -379,53 +379,36 @@ def detect_scr_events(
     Returns
     -------
     Dict[str, np.ndarray]
-        Dictionary with:
-        - 'onset_indices': SCR onset indices
+        Dictionary with one entry per event:
+        - 'onset_indices': SCR onset indices (lowest point in the 5 s before the peak
+          and after the previous one)
         - 'peak_indices': SCR peak indices
-        - 'amplitudes': SCR amplitudes (µS)
-        - 'rise_times_s': Rise times (seconds)
+        - 'amplitudes': SCR amplitudes from onset to peak (µS)
+        - 'rise_times_s': Rise times from onset to peak (seconds)
     """
-    min_dist = int(min_distance_s * fs)
-
-    # Find positive peaks
-    peaks, props = sp_signal.find_peaks(
+    peaks, _ = sp_signal.find_peaks(
         phasic_scr,
-        distance=min_dist,
+        distance=max(1, int(min_distance_s * fs)),
         prominence=min_amplitude,
-        height=min_amplitude,
     )
 
-    if len(peaks) == 0:
-        return {
-            "onset_indices": np.array([]),
-            "peak_indices": np.array([]),
-            "amplitudes": np.array([]),
-            "rise_times_s": np.array([]),
-        }
-
-    amplitudes = phasic_scr[peaks]
-    onset_indices = np.zeros(len(peaks), dtype=int)
-    rise_times = np.zeros(len(peaks))
-
-    min_rise_samples = int(min_rise_time_s * fs)
-
+    onsets = np.zeros(len(peaks), dtype=int)
+    previous_peak = 0
     for i, peak_idx in enumerate(peaks):
-        # Find onset: search backwards for minimum before this peak
-        search_start = max(0, peak_idx - int(5.0 * fs))
-        segment = phasic_scr[search_start:peak_idx]
-        if len(segment) > 0:
-            local_min_idx = np.argmin(segment) + search_start
-            onset_indices[i] = local_min_idx
-            rise_times[i] = (peak_idx - local_min_idx) / fs
-        else:
-            onset_indices[i] = max(0, peak_idx - min_rise_samples)
-            rise_times[i] = min_rise_time_s
+        search_start = max(previous_peak, peak_idx - int(5.0 * fs))
+        # Search backwards from the peak: the last of several equal minima is the onset
+        onsets[i] = peak_idx - np.argmin(phasic_scr[search_start:peak_idx + 1][::-1])
+        previous_peak = peak_idx
+
+    amplitudes = phasic_scr[peaks] - phasic_scr[onsets]
+    rise_times = (peaks - onsets) / fs
+    is_event = (amplitudes >= min_amplitude) & (rise_times >= min_rise_time_s)
 
     return {
-        "onset_indices": onset_indices,
-        "peak_indices": peaks,
-        "amplitudes": amplitudes,
-        "rise_times_s": rise_times,
+        "onset_indices": onsets[is_event],
+        "peak_indices": peaks[is_event],
+        "amplitudes": amplitudes[is_event],
+        "rise_times_s": rise_times[is_event],
     }
 
 
@@ -549,7 +532,7 @@ class EDAGenerator(BaseSignal):
         config = self.config
 
         # ── 1. Tonic Component (SCL) ─────────────────────────────────────────
-        drift_type = getattr(config, "drift_type", "random_walk")
+        drift_type = config.drift_type
         scl = generate_tonic_scl(
             t=t,
             fs=fs,
@@ -607,14 +590,15 @@ class EDAGenerator(BaseSignal):
         Generate EDA for a high-arousal state (stress, anxiety).
 
         High arousal features:
-        - Elevated SCL (high baseline conductance)
-        - Frequent, large-amplitude SCRs
-        - Faster decay
+        - Elevated SCL (doubled baseline conductance)
+        - Frequent SCRs
+        - Faster rise and decay
 
         Parameters
         ----------
         event_rate_multiplier : float
-            Multiplier for SCR rate relative to config baseline.
+            Multiplier for SCR rate relative to config baseline. The resulting rate is
+            limited to 5 events per second, the upper bound of `EDAConfig.event_rate_hz`.
 
         Returns
         -------
@@ -624,7 +608,7 @@ class EDAGenerator(BaseSignal):
         import copy
         high_config = copy.copy(self.config)
         high_config.scl_amplitude_us = self.config.scl_amplitude_us * 2.0
-        high_config.event_rate_hz = self.config.event_rate_hz * event_rate_multiplier
+        high_config.event_rate_hz = min(5.0, self.config.event_rate_hz * event_rate_multiplier)
         high_config.scr_rise_s = self.config.scr_rise_s * 0.7  # Faster rise
         high_config.scr_decay_s = self.config.scr_decay_s * 0.8  # Faster decay
 
@@ -656,26 +640,25 @@ class EDAGenerator(BaseSignal):
 
     def decompose(self) -> Tuple[np.ndarray, np.ndarray]:
         """
-        Generate EDA and decompose into tonic and phasic components.
+        Decompose the current realisation into tonic and phasic components.
 
         Returns
         -------
         Tuple[np.ndarray, np.ndarray]
             (tonic_scl, phasic_scr) components.
         """
-        eda = self.generate()
-        return decompose_eda(eda, self.fs)
+        return decompose_eda(self.generate_cached(), self.fs)
 
     def compute_features(self) -> Dict[str, float]:
         """
-        Generate EDA and compute feature metrics.
+        Compute feature metrics of the current realisation.
 
         Returns
         -------
         Dict[str, float]
             EDA feature dictionary.
         """
-        return compute_eda_features(self.generate(), self.fs)
+        return compute_eda_features(self.generate_cached(), self.fs)
 
     def summary(self) -> Dict[str, Any]:
         """
@@ -692,6 +675,7 @@ class EDAGenerator(BaseSignal):
             "event_rate_hz": self.config.event_rate_hz,
             "scr_rise_s": self.config.scr_rise_s,
             "scr_decay_s": self.config.scr_decay_s,
+            "drift_type": self.config.drift_type,
             "fs_hz": self.fs,
             "duration_s": self.duration_s,
             "n_samples": self.n_samples,
