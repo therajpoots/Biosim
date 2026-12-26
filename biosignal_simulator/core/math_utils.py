@@ -13,7 +13,126 @@ import numpy as np
 from scipy import signal as sp_signal
 from scipy.integrate import trapezoid
 from scipy.interpolate import interp1d
-from typing import Dict, Tuple, Optional, Union, List
+from typing import Dict, Optional
+
+# =====================================================================
+# 0. Shared Zero-Phase Filtering
+# =====================================================================
+
+def zero_phase_sosfilt(
+    sos: np.ndarray,
+    x: np.ndarray,
+    padlen: Optional[int] = None,
+    padtype: str = 'odd'
+) -> np.ndarray:
+    """
+    Zero-phase (forward-backward) filtering with second-order sections.
+
+    Transfer-function ``(b, a)`` coefficients lose precision for narrow or very
+    low-frequency bands (e.g. 0.5-40 Hz sampled at 2 kHz) and the filter then
+    diverges. Second-order sections stay stable, so all filters in the library
+    are applied through this helper.
+
+    Parameters
+    ----------
+    sos : np.ndarray
+        Second-order sections from ``scipy.signal`` designs (``output='sos'``).
+    x : np.ndarray
+        Signal array; filtered along its last axis.
+    padlen : Optional[int]
+        Edge padding in samples. Defaults to SciPy's rule and is shortened
+        automatically for records that are too short for it.
+    padtype : str
+        'odd' continues slow trends beyond the ends of the record, 'even' mirrors the
+        signal, which suits noise.
+
+    Returns
+    -------
+    np.ndarray
+        Filtered signal with the same shape as `x`.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    n_samples = x.shape[-1]
+    if n_samples == 0:
+        return x.copy()
+    if padlen is None:
+        n_taps = 2 * len(sos) + 1 - min((sos[:, 2] == 0).sum(), (sos[:, 5] == 0).sum())
+        padlen = 3 * n_taps
+    return sp_signal.sosfiltfilt(sos, x, axis=-1, padtype=padtype, padlen=int(max(0, min(padlen, n_samples - 1))))
+
+
+def filter_white_noise(sos: np.ndarray, noise: np.ndarray) -> np.ndarray:
+    """
+    Zero-phase filter unit-variance white noise, stationary up to the record edges.
+
+    Forward-backward filters such as ``scipy.signal.sosfiltfilt`` start from the level
+    of the first sample. That suits a measured signal, but the first sample of white
+    noise is as random as every other one: a lowpass or narrow bandpass filter turns it
+    into a transient many times larger than the filtered noise. Here the record is
+    continued on both sides with more white noise until the filter has settled.
+
+    The continuation comes from a generator that is seeded with the noise itself, so
+    equal input gives equal output and the caller's random stream is not used up.
+
+    Parameters
+    ----------
+    sos : np.ndarray
+        Second-order sections from ``scipy.signal`` designs (``output='sos'``).
+    noise : np.ndarray
+        White noise with unit variance; filtered along its last axis.
+
+    Returns
+    -------
+    np.ndarray
+        Filtered noise with the same shape as `noise`.
+    """
+    noise = np.asarray(noise, dtype=np.float64)
+    if noise.ndim > 1:
+        return np.array([filter_white_noise(sos, channel) for channel in noise])
+    n_samples = len(noise)
+    if n_samples == 0:
+        return noise.copy()
+
+    # Six time constants of the slowest pole
+    slowest_pole = np.max(np.abs(sp_signal.sos2zpk(sos)[1]))
+    settle = int(np.ceil(6.0 / max(-np.log(slowest_pole), 1e-9))) if slowest_pole > 0.0 else 1
+
+    rng = np.random.default_rng(np.frombuffer(noise[:4].tobytes(), dtype=np.uint32))
+    extended = np.concatenate([rng.normal(size=settle), noise, rng.normal(size=settle)])
+    forward = sp_signal.sosfilt(sos, extended)
+    backward = sp_signal.sosfilt(sos, forward[::-1])[::-1]
+    return backward[settle:settle + n_samples].copy()
+
+
+def slow_fluctuation(rng: np.random.Generator, n_samples: int, fs: float, cutoff_hz: float) -> np.ndarray:
+    """
+    Random fluctuation below `cutoff_hz` with zero mean and unit standard deviation.
+
+    Mean and standard deviation hold for the record itself, also if it is short
+    compared with the period of the fluctuation; it then is a slow drift.
+
+    Parameters
+    ----------
+    rng : np.random.Generator
+        Random number generator.
+    n_samples : int
+        Number of samples.
+    fs : float
+        Sampling frequency in Hz.
+    cutoff_hz : float
+        Bandwidth of the fluctuation in Hz.
+
+    Returns
+    -------
+    np.ndarray
+        Fluctuation of shape (n_samples,). All zeros for a single sample.
+    """
+    sos = sp_signal.butter(2, min(cutoff_hz / (0.5 * fs), 0.9), btype='lowpass', output='sos')
+    slow = filter_white_noise(sos, rng.normal(0.0, 1.0, size=n_samples))
+    slow -= np.mean(slow) if n_samples else 0.0
+    spread = np.std(slow) if n_samples else 0.0
+    return slow / spread if spread > 0.0 else np.zeros(n_samples)
+
 
 # =====================================================================
 # 1. Basic Amplitude and Power Conversions
@@ -140,15 +259,18 @@ def bandpower(
 ) -> float:
     """
     Estimate the average power of a signal within a specific frequency band.
-    
+
     Integrates the Power Spectral Density (PSD) over the range [fmin, fmax]
     using the trapezoidal rule:
         Power = integral_{fmin}^{fmax} PSD(f) df
-        
+
+    The PSD is interpolated at the two band edges, so narrow bands are measured
+    correctly and the powers of adjacent bands add up.
+
     Supported PSD estimation methods:
     - 'welch': Welch's averaged periodogram (reduces variance, recommended).
     - 'periodogram': Standard periodogram (higher resolution, higher variance).
-    
+
     Parameters
     ----------
     x : np.ndarray
@@ -162,13 +284,14 @@ def bandpower(
     method : str
         Method for PSD estimation: 'welch' or 'periodogram' (default: 'welch').
     nperseg : Optional[int]
-        Length of each segment for Welch's method (default: min(256, len(x))).
-        
+        Length of each segment for Welch's method. By default 256 samples, or more
+        when that is needed to place eight frequency bins across the band.
+
     Returns
     -------
     float
         Average band power.
-        
+
     Raises
     ------
     ValueError
@@ -180,29 +303,23 @@ def bandpower(
         raise ValueError("Frequency limits must be non-negative")
     if fmin >= fmax:
         raise ValueError("fmin must be strictly less than fmax")
-        
+
     method_clean = method.strip().lower()
-    
-    # Select segment size for Welch
-    if nperseg is None:
-        nperseg = min(256, len(x))
-        
-    if method_clean == 'welch' and len(x) >= 8:
-        # Welch PSD
-        f, psd = sp_signal.welch(x, fs=fs, nperseg=nperseg)
-    elif method_clean == 'periodogram' or len(x) < 8:
-        # Periodogram PSD
-        f, psd = sp_signal.periodogram(x, fs=fs)
-    else:
+    if method_clean not in {'welch', 'periodogram'}:
         raise ValueError(f"Unknown PSD method: {method}. Use 'welch' or 'periodogram'.")
-        
-    # Find frequency bin indices
-    idx = (f >= fmin) & (f <= fmax)
-    if not np.any(idx):
+
+    if method_clean == 'welch' and len(x) >= 8:
+        if nperseg is None:
+            nperseg = max(256, int(np.ceil(8.0 * fs / (fmax - fmin))))
+        f, psd = sp_signal.welch(x, fs=fs, nperseg=min(nperseg, len(x)))
+    else:
+        f, psd = sp_signal.periodogram(x, fs=fs)
+
+    low, high = max(fmin, f[0]), min(fmax, f[-1])
+    if high <= low:
         return 0.0
-        
-    # Integrate PSD slice
-    return float(trapezoid(psd[idx], f[idx]))
+    grid = np.concatenate(([low], f[(f > low) & (f < high)], [high]))
+    return float(trapezoid(np.interp(grid, f, psd), grid))
 
 
 def spectral_shape(n: int, fs: float, exponent: float) -> np.ndarray:
@@ -268,7 +385,7 @@ def compute_snr_components(clean: np.ndarray, noise_components: Dict[str, np.nda
         if p_noise <= 1e-15:
             snrs[name] = 150.0  # Infinite SNR simulation
         else:
-            snrs[name] = 10.0 * np.log10(p_signal / p_noise)
+            snrs[name] = float(10.0 * np.log10(p_signal / p_noise))
             
     return snrs
 
@@ -301,9 +418,9 @@ def butter_lowpass(x: np.ndarray, fs: float, cutoff: float, order: int = 4) -> n
     if cutoff >= nyq:
         return x  # Cutoff above Nyquist; return original signal
         
-    b, a = sp_signal.butter(order, cutoff / nyq, btype='low')
+    sos = sp_signal.butter(order, cutoff / nyq, btype='low', output='sos')
     pad_len = min(150, len(x) // 3)
-    return sp_signal.filtfilt(b, a, x, padlen=pad_len)
+    return zero_phase_sosfilt(sos, x, padlen=pad_len)
 
 
 def butter_highpass(x: np.ndarray, fs: float, cutoff: float, order: int = 4) -> np.ndarray:
@@ -330,9 +447,9 @@ def butter_highpass(x: np.ndarray, fs: float, cutoff: float, order: int = 4) -> 
     if cutoff <= 0.0 or cutoff >= nyq:
         return x - np.mean(x)  # Fall back to removing DC offset
         
-    b, a = sp_signal.butter(order, cutoff / nyq, btype='high')
+    sos = sp_signal.butter(order, cutoff / nyq, btype='high', output='sos')
     pad_len = min(150, len(x) // 3)
-    return sp_signal.filtfilt(b, a, x, padlen=pad_len)
+    return zero_phase_sosfilt(sos, x, padlen=pad_len)
 
 
 def butter_bandpass(x: np.ndarray, fs: float, low: float, high: float, order: int = 4) -> np.ndarray:
@@ -364,9 +481,9 @@ def butter_bandpass(x: np.ndarray, fs: float, low: float, high: float, order: in
     if low_norm >= 1.0 or high_norm <= 0.0 or low_norm >= high_norm:
         return x
         
-    b, a = sp_signal.butter(order, [low_norm, high_norm], btype='bandpass')
+    sos = sp_signal.butter(order, [low_norm, high_norm], btype='bandpass', output='sos')
     pad_len = min(150, len(x) // 3)
-    return sp_signal.filtfilt(b, a, x, padlen=pad_len)
+    return zero_phase_sosfilt(sos, x, padlen=pad_len)
 
 
 def butter_notch(x: np.ndarray, fs: float, f_notch: float, q: float = 30.0) -> np.ndarray:
@@ -394,9 +511,9 @@ def butter_notch(x: np.ndarray, fs: float, f_notch: float, q: float = 30.0) -> n
         return x
         
     w0 = f_notch / nyq
-    b, a = sp_signal.iirnotch(w0, q)
+    sos = sp_signal.tf2sos(*sp_signal.iirnotch(w0, q))
     pad_len = min(150, len(x) // 3)
-    return sp_signal.filtfilt(b, a, x, padlen=pad_len)
+    return zero_phase_sosfilt(sos, x, padlen=pad_len)
 
 
 # =====================================================================
@@ -495,8 +612,8 @@ def autocorrelation(x: np.ndarray, max_lag: Optional[int] = None) -> np.ndarray:
         
     x_centered = (x - mean_val) / std_val
     
-    # Compute using FFT correlation
-    corr = np.correlate(x_centered, x_centered, mode='full')
+    # FFT correlation keeps long records tractable (O(n log n))
+    corr = sp_signal.correlate(x_centered, x_centered, mode='full', method='auto')
     # Pull lags starting from midpoint (lag 0)
     mid = len(corr) // 2
     return corr[mid : mid + max_lag + 1] / n
@@ -654,9 +771,9 @@ def compute_kurtosis(x: np.ndarray, fisher: bool = True, bias: bool = True) -> f
     If fisher is True, the kurtosis is relative to a normal distribution (excess kurtosis):
         g_2_excess = g_2 - 3
         
-    If bias is False, the unbiased kurtosis/excess kurtosis estimators are:
-        G_2 = ( (N - 1) / ((N - 2) * (N - 3)) ) * ( (N + 1) * g_2 - 3 * (N - 1) )
-        G_2_excess = G_2 - ( 3 * (N - 1)^2 / ((N - 2) * (N - 3)) )
+    If bias is False, the unbiased excess kurtosis/kurtosis estimators are:
+        G_2_excess = ( (N - 1) / ((N - 2) * (N - 3)) ) * ( (N + 1) * g_2 - 3 * (N - 1) )
+        G_2 = G_2_excess + 3
         
     Parameters
     ----------
@@ -696,12 +813,9 @@ def compute_kurtosis(x: np.ndarray, fisher: bool = True, bias: bool = True) -> f
         else:
             return float(g2)
     else:
-        # Unbiased estimator
-        val = ((n - 1) / ((n - 2) * (n - 3))) * ((n + 1) * g2 - 3 * (n - 1))
-        if fisher:
-            return float(val - 3.0 * (n - 1) ** 2 / ((n - 2) * (n - 3)))
-        else:
-            return float(val)
+        # Unbiased estimator; the bracketed term is already the excess kurtosis
+        excess = ((n - 1) / ((n - 2) * (n - 3))) * ((n + 1) * g2 - 3 * (n - 1))
+        return float(excess if fisher else excess + 3.0)
 
 
 def compute_zcr(x: np.ndarray) -> float:
@@ -723,18 +837,24 @@ def compute_zcr(x: np.ndarray) -> float:
     Returns
     -------
     float
-        The zero-crossing rate (fraction between 0.0 and 1.0).
+        The zero-crossing rate (fraction between 0.0 and 1.0). NaN if the
+        signal contains NaN or infinite samples.
     """
     n = len(x)
     if n <= 1:
         return 0.0
         
+    if not np.all(np.isfinite(x)):
+        return float('nan')
+        
     # Subtract mean to account for DC offset
     x_centered = x - np.mean(x)
     
-    # Detect zero crossings
-    crossings = np.diff(np.sign(x_centered)) != 0
-    return float(np.sum(crossings) / (n - 1))
+    # Samples that are exactly zero carry no sign: skipping them counts a crossing
+    # through zero once instead of twice.
+    signs = np.sign(x_centered)
+    signs = signs[signs != 0]
+    return float(np.count_nonzero(np.diff(signs)) / (n - 1))
 
 
 def compute_shannon_entropy(x: np.ndarray, bins: int = 50) -> float:
@@ -758,10 +878,14 @@ def compute_shannon_entropy(x: np.ndarray, bins: int = 50) -> float:
     Returns
     -------
     float
-        Shannon entropy in bits.
+        Shannon entropy in bits. NaN if the signal contains NaN or infinite samples.
     """
     if len(x) == 0:
         return 0.0
+    if not np.all(np.isfinite(x)):
+        return float('nan')
+    if np.ptp(x) <= 4 * bins * np.spacing(np.max(np.abs(x))):
+        return 0.0  # Constant within the floating point resolution
         
     # Calculate histogram
     counts, _ = np.histogram(x, bins=bins)
@@ -836,9 +960,9 @@ def chebyshev1_lowpass(x: np.ndarray, fs: float, cutoff: float, rp: float = 1.0,
     nyq = 0.5 * fs
     if cutoff >= nyq:
         return x
-    b, a = sp_signal.cheby1(order, rp, cutoff / nyq, btype='low')
+    sos = sp_signal.cheby1(order, rp, cutoff / nyq, btype='low', output='sos')
     pad_len = min(150, len(x) // 3)
-    return sp_signal.filtfilt(b, a, x, padlen=pad_len)
+    return zero_phase_sosfilt(sos, x, padlen=pad_len)
 
 
 def chebyshev2_lowpass(x: np.ndarray, fs: float, cutoff: float, rs: float = 40.0, order: int = 4) -> np.ndarray:
@@ -868,9 +992,9 @@ def chebyshev2_lowpass(x: np.ndarray, fs: float, cutoff: float, rs: float = 40.0
     nyq = 0.5 * fs
     if cutoff >= nyq:
         return x
-    b, a = sp_signal.cheby2(order, rs, cutoff / nyq, btype='low')
+    sos = sp_signal.cheby2(order, rs, cutoff / nyq, btype='low', output='sos')
     pad_len = min(150, len(x) // 3)
-    return sp_signal.filtfilt(b, a, x, padlen=pad_len)
+    return zero_phase_sosfilt(sos, x, padlen=pad_len)
 
 
 def ellip_lowpass(x: np.ndarray, fs: float, cutoff: float, rp: float = 1.0, rs: float = 40.0, order: int = 4) -> np.ndarray:
@@ -902,9 +1026,9 @@ def ellip_lowpass(x: np.ndarray, fs: float, cutoff: float, rp: float = 1.0, rs: 
     nyq = 0.5 * fs
     if cutoff >= nyq:
         return x
-    b, a = sp_signal.ellip(order, rp, rs, cutoff / nyq, btype='low')
+    sos = sp_signal.ellip(order, rp, rs, cutoff / nyq, btype='low', output='sos')
     pad_len = min(150, len(x) // 3)
-    return sp_signal.filtfilt(b, a, x, padlen=pad_len)
+    return zero_phase_sosfilt(sos, x, padlen=pad_len)
 
 
 def bessel_lowpass(x: np.ndarray, fs: float, cutoff: float, order: int = 4) -> np.ndarray:
@@ -932,9 +1056,9 @@ def bessel_lowpass(x: np.ndarray, fs: float, cutoff: float, order: int = 4) -> n
     nyq = 0.5 * fs
     if cutoff >= nyq:
         return x
-    b, a = sp_signal.bessel(order, cutoff / nyq, btype='low', norm='mag')
+    sos = sp_signal.bessel(order, cutoff / nyq, btype='low', norm='mag', output='sos')
     pad_len = min(150, len(x) // 3)
-    return sp_signal.filtfilt(b, a, x, padlen=pad_len)
+    return zero_phase_sosfilt(sos, x, padlen=pad_len)
 
 
 def detrend_polynomial(x: np.ndarray, deg: int = 1) -> np.ndarray:
@@ -1067,9 +1191,7 @@ def compute_ssim_1d(x: np.ndarray, y: np.ndarray, window_size: int = 101, k1: fl
     n = len(x)
     if window_size % 2 == 0:
         window_size += 1
-    window_size = min(window_size, n)
-    if window_size < 3:
-        window_size = 3
+    window_size = min(max(window_size, 3), n)
         
     if dynamic_range is None:
         dr = np.max(x) - np.min(x)
@@ -1142,9 +1264,9 @@ def chebyshev1_highpass(x: np.ndarray, fs: float, cutoff: float, rp: float = 1.0
     nyq = 0.5 * fs
     if cutoff <= 0.0 or cutoff >= nyq:
         return x - np.mean(x)
-    b, a = sp_signal.cheby1(order, rp, cutoff / nyq, btype='high')
+    sos = sp_signal.cheby1(order, rp, cutoff / nyq, btype='high', output='sos')
     pad_len = min(150, len(x) // 3)
-    return sp_signal.filtfilt(b, a, x, padlen=pad_len)
+    return zero_phase_sosfilt(sos, x, padlen=pad_len)
 
 
 def chebyshev2_highpass(x: np.ndarray, fs: float, cutoff: float, rs: float = 40.0, order: int = 4) -> np.ndarray:
@@ -1172,9 +1294,9 @@ def chebyshev2_highpass(x: np.ndarray, fs: float, cutoff: float, rs: float = 40.
     nyq = 0.5 * fs
     if cutoff <= 0.0 or cutoff >= nyq:
         return x - np.mean(x)
-    b, a = sp_signal.cheby2(order, rs, cutoff / nyq, btype='high')
+    sos = sp_signal.cheby2(order, rs, cutoff / nyq, btype='high', output='sos')
     pad_len = min(150, len(x) // 3)
-    return sp_signal.filtfilt(b, a, x, padlen=pad_len)
+    return zero_phase_sosfilt(sos, x, padlen=pad_len)
 
 
 def ellip_highpass(x: np.ndarray, fs: float, cutoff: float, rp: float = 1.0, rs: float = 40.0, order: int = 4) -> np.ndarray:
@@ -1204,9 +1326,9 @@ def ellip_highpass(x: np.ndarray, fs: float, cutoff: float, rp: float = 1.0, rs:
     nyq = 0.5 * fs
     if cutoff <= 0.0 or cutoff >= nyq:
         return x - np.mean(x)
-    b, a = sp_signal.ellip(order, rp, rs, cutoff / nyq, btype='high')
+    sos = sp_signal.ellip(order, rp, rs, cutoff / nyq, btype='high', output='sos')
     pad_len = min(150, len(x) // 3)
-    return sp_signal.filtfilt(b, a, x, padlen=pad_len)
+    return zero_phase_sosfilt(sos, x, padlen=pad_len)
 
 
 def bessel_highpass(x: np.ndarray, fs: float, cutoff: float, order: int = 4) -> np.ndarray:
@@ -1232,6 +1354,6 @@ def bessel_highpass(x: np.ndarray, fs: float, cutoff: float, order: int = 4) -> 
     nyq = 0.5 * fs
     if cutoff <= 0.0 or cutoff >= nyq:
         return x - np.mean(x)
-    b, a = sp_signal.bessel(order, cutoff / nyq, btype='high', norm='mag')
+    sos = sp_signal.bessel(order, cutoff / nyq, btype='high', norm='mag', output='sos')
     pad_len = min(150, len(x) // 3)
-    return sp_signal.filtfilt(b, a, x, padlen=pad_len)
+    return zero_phase_sosfilt(sos, x, padlen=pad_len)

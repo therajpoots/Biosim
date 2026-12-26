@@ -18,7 +18,7 @@ import functools
 from abc import ABC, abstractmethod, ABCMeta
 from typing import Optional, Tuple, Dict, Any, Callable, TypeVar, Type, Union, List, ClassVar
 import numpy as np
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, is_dataclass, replace
 from enum import Enum
 
 # =====================================================================
@@ -87,10 +87,13 @@ class SignalRegistry(ABCMeta):
 
     def __new__(mcs, name: str, bases: Tuple[type, ...], attrs: Dict[str, Any]) -> type:
         cls = super().__new__(mcs, name, bases, attrs)
-        # Register classes that inherit from BaseSignal and are not abstract (have a generate method)
-        if name != 'BaseSignal' and not attrs.get('__abstractmethods__', None):
+        # Register concrete generators only; abstract intermediate classes cannot be instantiated.
+        if name != 'BaseSignal' and not getattr(cls, '__abstractmethods__', None):
             reg_name = name.replace('Generator', '').lower()
-            if reg_name in mcs._registry:
+            existing = mcs._registry.get(reg_name)
+            # Running a definition again (notebook cell, module reload) replaces the old class.
+            redefined = existing is not None and (existing.__module__, existing.__qualname__) == (cls.__module__, cls.__qualname__)
+            if existing is not None and not redefined:
                 raise RegistryError(f"Duplicate registration conflict: '{reg_name}' is already registered.")
             mcs._registry[reg_name] = cls  # type: ignore
         return cls
@@ -213,6 +216,14 @@ class NoiseConfig:
 # 6. Base Signal Generator Class
 # =====================================================================
 
+def _remember_realisation(generate: Callable[..., np.ndarray]) -> Callable[..., np.ndarray]:
+    """Wrap ``generate`` so that the returned signal becomes the generator's current realisation."""
+    @functools.wraps(generate)
+    def wrapper(self: 'BaseSignal', *args: Any, **kwargs: Any) -> np.ndarray:
+        return self._set_realisation(generate(self, *args, **kwargs))
+    return wrapper
+
+
 class BaseSignal(ABC, metaclass=SignalRegistry):
     """
     Abstract base class for all physiological signal generators.
@@ -223,7 +234,21 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
     Subclasses must implement:
         - `generate()`: Returns the clean signal.
         - `validate_parameters()`: Validates config boundary conditions.
+
+    Realisations
+    ------------
+    Every call to `generate()` draws a new realisation from the generator's random
+    stream and stores it as the *current* one. `generate_cached()` and everything
+    built on it (`to_record()`, `resample()`, `SignalMixer`, peak detection and
+    feature helpers) use that current realisation, so results always refer to the
+    signal that was last returned. `reset_rng()` restarts the stream from the seed.
     """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        implementation = cls.__dict__.get('generate')
+        if implementation is not None and not getattr(implementation, '__isabstractmethod__', False):
+            cls.generate = _remember_realisation(implementation)  # type: ignore[method-assign]
     
     def __init__(
         self,
@@ -285,6 +310,10 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
         
         # Calculate sample parameters
         self._n_samples = int(np.round(self.fs * self.duration_s))
+        if self._n_samples < 1:
+            raise ParameterValidationError(
+                f"duration_s={duration_s} s at fs={fs} Hz does not contain a single sample."
+            )
         self._t = np.arange(self._n_samples, dtype=np.float64) / self.fs
         
         # Cache management
@@ -322,25 +351,27 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
         
     def generate_cached(self) -> np.ndarray:
         """
-        Generate the signal, utilizing internal cache if enabled.
-        
+        Return the current realisation, generating one first if there is none.
+
+        The current realisation is the signal returned by the latest `generate()` call.
+        With `cache_enabled=False` a new realisation is generated on every call.
+
         Returns
         -------
         np.ndarray
             The generated physiological signal.
         """
-        if self.cache_enabled and self._cache is not None:
-            # B-04 FIX: increment on cache hits too, not just on cache misses
-            self._generation_count += 1
-            return self._cache.copy()
-            
-        signal = self.generate()
-        if self.cache_enabled:
-            self._cache = signal.copy()
-            
         self._generation_count += 1
-        return signal
+        if self.cache_enabled and self._cache is not None:
+            return self._cache.copy()
+        return self.generate()
         
+    def _set_realisation(self, signal: np.ndarray) -> np.ndarray:
+        """Make `signal` the current realisation and return it."""
+        if self.cache_enabled:
+            self._cache = np.array(signal, copy=True)
+        return signal
+
     def clear_cache(self) -> None:
         """Clear the cached generated signal."""
         self._cache = None
@@ -350,25 +381,32 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
         self.rng = np.random.default_rng(self.seed)
         self.clear_cache()
         
-    def resample(self, new_fs: float) -> np.ndarray:
+    def resample(self, new_fs: float, method: Optional[Union[str, InterpolationMethod]] = None) -> np.ndarray:
         """
-        Resample the generated signal to a new sampling frequency.
-        
+        Resample the current realisation to a new sampling frequency.
+
+        When the rate is reduced, content above the new Nyquist frequency is removed
+        first (zero-phase order-8 Chebyshev filter at 80 % of the new Nyquist
+        frequency), so it does not alias into the result.
+
         Mathematical Formulation:
             For Lanczos resampling, the reconstruction kernel is:
                 L(t) = sinc(t) * sinc(t / a)  for -a < t < a
             where 'a' is the window size parameter (typically 3).
-        
+
         Parameters
         ----------
         new_fs : float
             New sampling frequency in Hz (must be > 0).
-            
+        method : Optional[Union[str, InterpolationMethod]]
+            Interpolation method for this call ('linear', 'cubic', 'spline', 'nearest'
+            or 'lanczos'). Defaults to the generator's `interpolation_method`.
+
         Returns
         -------
         np.ndarray
             The resampled signal array.
-            
+
         Raises
         ------
         ParameterValidationError
@@ -378,43 +416,53 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
         """
         if new_fs <= 0:
             raise ParameterValidationError(f"New sampling frequency must be positive, got {new_fs} Hz.")
-            
+        if method is None:
+            method = self.interpolation_method
+        elif not isinstance(method, InterpolationMethod):
+            method = InterpolationMethod(str(method).strip().lower())
+
         signal = self.generate_cached()
         if np.isclose(self.fs, new_fs):
-            return signal.copy()
-            
-        n_new_samples = int(np.round(new_fs * self.duration_s))
-        t_new = np.arange(n_new_samples, dtype=np.float64) / new_fs
-        
+            return signal
+
+        n_new_samples = max(1, int(np.round(new_fs * self.duration_s)))
+        # Hold the last sample instead of extrapolating beyond the recorded interval
+        t_new = np.minimum(np.arange(n_new_samples, dtype=np.float64) / new_fs, self._t[-1])
+
         try:
-            if self.multichannel:
-                resampled = np.zeros((self.n_channels, n_new_samples))
-                for c in range(self.n_channels):
-                    resampled[c] = self._interpolate_1d(self._t, signal[c], t_new)
-                return resampled
-            else:
-                return self._interpolate_1d(self._t, signal, t_new)
+            if new_fs < self.fs and method != InterpolationMethod.LANCZOS:
+                # The Lanczos path uses a polyphase filter that already limits the band
+                from scipy.signal import cheby1
+                from biosignal_simulator.core.math_utils import zero_phase_sosfilt
+                signal = zero_phase_sosfilt(cheby1(8, 0.05, 0.8 * new_fs / self.fs, output='sos'), signal)
+            if signal.ndim == 2:
+                return np.array([self._interpolate_1d(self._t, channel, t_new, method) for channel in signal])
+            return self._interpolate_1d(self._t, signal, t_new, method)
         except Exception as e:
-            raise SignalProcessingError(f"Resampling interpolation failed: {e}")
+            raise SignalProcessingError(f"Resampling interpolation failed: {e}") from e
             
-    def _interpolate_1d(self, t_orig: np.ndarray, x: np.ndarray, t_new: np.ndarray) -> np.ndarray:
+    def _interpolate_1d(
+        self,
+        t_orig: np.ndarray,
+        x: np.ndarray,
+        t_new: np.ndarray,
+        method: Optional[InterpolationMethod] = None
+    ) -> np.ndarray:
         """Helper to interpolate 1D arrays based on configuration method."""
-        if self.interpolation_method == InterpolationMethod.LINEAR:
+        method = method or self.interpolation_method
+        if method == InterpolationMethod.LINEAR or len(x) < 4:
             return np.interp(t_new, t_orig, x)
-            
-        if self.interpolation_method == InterpolationMethod.LANCZOS:
+
+        if method == InterpolationMethod.LANCZOS:
             return self._lanczos_interpolation(t_orig, x, t_new, a=3)
-            
+
         from scipy.interpolate import interp1d
-        method_str = "linear"
-        if self.interpolation_method == InterpolationMethod.CUBIC:
-            method_str = "cubic"
-        elif self.interpolation_method == InterpolationMethod.SPLINE:
-            method_str = "quadratic"
-        elif self.interpolation_method == InterpolationMethod.NEAREST:
-            method_str = "nearest"
-            
-        f = interp1d(t_orig, x, kind=method_str, fill_value="extrapolate")
+        kind = {
+            InterpolationMethod.CUBIC: "cubic",
+            InterpolationMethod.SPLINE: "quadratic",
+            InterpolationMethod.NEAREST: "nearest",
+        }[method]
+        f = interp1d(t_orig, x, kind=kind, fill_value="extrapolate")
         return f(t_new)
         
     def _lanczos_interpolation(self, t_orig: np.ndarray, x: np.ndarray, t_new: np.ndarray, a: int = 3) -> np.ndarray:
@@ -505,7 +553,7 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
         linear :
             Fits a linear regression model and subtracts the trend line.
         cubic_spline :
-            Fits a cubic spline using control points sampled at ~1 second intervals.
+            Fits a cubic spline through local medians taken every 0.5 seconds.
         iir_highpass :
             Applies a bidirectional 0.5 Hz highpass Butterworth filter (zero phase shift).
         savitzky_golay :
@@ -554,87 +602,57 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
             
     def _remove_baseline_1d(self, x: np.ndarray, method: BaselineRemovalMethod) -> np.ndarray:
         """Apply baseline correction on a 1-D array."""
-        
+        from biosignal_simulator.core.math_utils import butter_highpass, detrend_polynomial
+
         if method == BaselineRemovalMethod.MEAN:
             return x - np.mean(x)
-            
+
         elif method == BaselineRemovalMethod.LINEAR:
-            from numpy.polynomial import Polynomial
-            indices = np.arange(len(x))
-            poly = Polynomial.fit(indices, x, 1)
-            return x - poly(indices)
-            
+            return detrend_polynomial(x, deg=1)
+
         elif method == BaselineRemovalMethod.CUBIC_SPLINE:
-            from scipy.interpolate import UnivariateSpline
-            indices = np.arange(len(x))
-            
-            # Subsample control points at roughly 1-second intervals
-            step = max(10, int(np.round(self.fs)))
-            control_indices = np.arange(0, len(x), step)
-            
-            if len(control_indices) < 4:
+            from scipy.interpolate import CubicSpline
+
+            # Knots every 0.5 s at the median of the surrounding 0.6 s: the median ignores
+            # narrow waves such as the QRS complex, the spline follows the slow drift.
+            half_window = max(1, int(np.round(0.3 * self.fs)))
+            step = max(1, int(np.round(0.5 * self.fs)))
+            knots = np.unique(np.append(np.arange(0, len(x), step), len(x) - 1))
+            if len(knots) < 4:
                 # Fallback to mean subtraction if signal is too short for cubic spline
                 return x - np.mean(x)
-                
-            spline = UnivariateSpline(
-                control_indices, x[control_indices], k=3, s=1e6
-            )
-            return x - spline(indices)
-            
+            levels = [np.median(x[max(0, k - half_window): k + half_window + 1]) for k in knots]
+            return x - CubicSpline(knots, levels, bc_type='natural')(np.arange(len(x)))
+
         elif method == BaselineRemovalMethod.IIR_HIGHPASS:
-            from scipy.signal import butter, filtfilt
             cutoff = 0.5
-            nyq = self.fs * 0.5
-            
-            if cutoff >= nyq:
+            if cutoff >= 0.5 * self.fs:
                 # If fs is extremely low, fall back to linear baseline removal
-                from numpy.polynomial import Polynomial
-                indices = np.arange(len(x))
-                poly = Polynomial.fit(indices, x, 1)
-                return x - poly(indices)
-                
-            b, a = butter(4, cutoff / nyq, btype='high')
-            pad_len = min(150, len(x) // 3)
-            return filtfilt(b, a, x, padlen=pad_len)
-            
+                return detrend_polynomial(x, deg=1)
+            return butter_highpass(x, self.fs, cutoff, order=4)
+
         elif method == BaselineRemovalMethod.SAVITZKY_GOLAY:
             from scipy.signal import savgol_filter
             # Savitzky-Golay baseline estimation: large window size fits low-frequency components
             # Window size must be an odd integer, representing ~1.5 seconds of data
-            win_len = int(np.round(1.5 * self.fs))
-            if win_len % 2 == 0:
-                win_len += 1
-            win_len = max(5, min(win_len, len(x) - (1 if len(x) % 2 == 0 else 0)))
-            
-            if win_len < 3:
+            longest_odd = len(x) if len(x) % 2 == 1 else len(x) - 1
+            win_len = min(max(5, int(np.round(1.5 * self.fs)) | 1), longest_odd)
+            if win_len < 5:
                 return x - np.mean(x)
-                
-            baseline = savgol_filter(x, window_length=win_len, polyorder=2)
-            return x - baseline
-            
+            return x - savgol_filter(x, window_length=win_len, polyorder=2)
+
         elif method == BaselineRemovalMethod.DOUBLE_MEDIAN:
             # Double median filter (widely used in ECG processing)
             # Step 1: Median filter with 200 ms window to remove QRS complexes
             # Step 2: Median filter with 600 ms window to remove T-waves, leaving only baseline wander
-            from scipy.signal import medfilt
-            
-            win_1 = int(np.round(0.2 * self.fs))
-            if win_1 % 2 == 0:
-                win_1 += 1
-            win_1 = max(3, win_1)
-            
-            win_2 = int(np.round(0.6 * self.fs))
-            if win_2 % 2 == 0:
-                win_2 += 1
-            win_2 = max(3, win_2)
-            
-            # Step 1
-            x_filtered_1 = medfilt(x, kernel_size=win_1)
-            # Step 2
-            baseline = medfilt(x_filtered_1, kernel_size=win_2)
-            
+            # The record is extended with its edge values: zero padding would bend the
+            # baseline of any signal with an offset (e.g. EDA) at both ends.
+            from scipy.ndimage import median_filter
+            win_1 = max(3, int(np.round(0.2 * self.fs)) | 1)
+            win_2 = max(3, int(np.round(0.6 * self.fs)) | 1)
+            baseline = median_filter(median_filter(x, size=win_1, mode='nearest'), size=win_2, mode='nearest')
             return x - baseline
-            
+
         else:
             raise ValueError(f"Unsupported baseline removal method enum: {method}")
             
@@ -722,16 +740,6 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
         if noise_components is None:
             noise_components = {}
             
-        # Extract configuration parameters from class instance dict
-        sig_params = {}
-        for k, v in self.__dict__.items():
-            # B-05 FIX: typing.Callable cannot be used in isinstance — use callable() instead
-            if not k.startswith('_') and not isinstance(v, (np.random.Generator, np.ndarray)) and not callable(v):
-                if isinstance(v, Enum):
-                    sig_params[k] = v.value
-                else:
-                    sig_params[k] = v
-                
         meta = {"notes": notes}
         
         return SignalRecord(
@@ -741,10 +749,27 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
             clean=clean_sig,
             noisy=noisy,
             noise_components=noise_components,
-            signal_params=sig_params,
+            signal_params=self.describe_parameters(),
             snr_db=snr_db,
             metadata=meta
         )
+
+    def describe_parameters(self) -> Dict[str, Any]:
+        """
+        Return the plain settings of this generator, including its configuration fields.
+
+        Only simple values are included, so the result can be stored next to a record
+        in any of the export formats.
+        """
+        params: Dict[str, Any] = {
+            k: (v.value if isinstance(v, Enum) else v)
+            for k, v in self.__dict__.items()
+            if not k.startswith('_') and isinstance(v, (bool, int, float, str, type(None), Enum, np.generic))
+        }
+        config = getattr(self, 'config', None)
+        if is_dataclass(config) and not isinstance(config, type):
+            params.update(asdict(config))
+        return params
 
     def plot(self, show: bool = True, filepath: Optional[str] = None) -> Any:
         """
@@ -801,6 +826,36 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
 # 7. Base Noise Model Class
 # =====================================================================
 
+def snr_gain(noise: np.ndarray, signal: np.ndarray, snr_db: float) -> float:
+    """
+    Compute the factor that brings noise to a target SNR relative to a signal.
+
+    Both powers are mean squared amplitudes over the whole array, so offsets count.
+
+    Parameters
+    ----------
+    noise : np.ndarray
+        Noise array.
+    signal : np.ndarray
+        Clean reference signal.
+    snr_db : float
+        Target SNR in dB.
+
+    Returns
+    -------
+    float
+        Gain for the noise; 1.0 for noise without any power.
+    """
+    p_signal = max(float(np.mean(np.square(signal))), 1e-15)
+    p_noise = float(np.mean(np.square(noise)))
+    if p_noise <= 0.0:
+        return 1.0
+    # B-10 FIX: the target can underflow to 0.0 for very high SNR values
+    # (e.g. snr_db=150 for a signal with little power), so it has a minimum
+    p_noise_target = max(p_signal / (10.0 ** (snr_db / 10.0)), 1e-30)
+    return float(np.sqrt(p_noise_target / p_noise))
+
+
 class BaseNoiseModel(ABC):
     """
     Abstract base class for all physiological and environmental noise sources.
@@ -842,6 +897,97 @@ class BaseNoiseModel(ABC):
         """
         pass
         
+    def generate_multichannel(self, n_channels: int, n_samples: int, fs: float) -> np.ndarray:
+        """
+        Synthesize noise for several channels at once.
+
+        The default draws an independent realisation per channel. Models whose
+        channels are physically related (shared motion, mains coupling, spatial
+        correlation, crosstalk) override this method.
+
+        Parameters
+        ----------
+        n_channels : int
+            Number of channels.
+        n_samples : int
+            Number of samples per channel.
+        fs : float
+            Sampling frequency in Hz.
+
+        Returns
+        -------
+        np.ndarray
+            Noise array of shape (n_channels, n_samples).
+        """
+        if n_channels <= 0 or n_samples <= 0:
+            return np.empty((max(n_channels, 0), 0), dtype=np.float64)
+        return np.array([self.generate(n_samples, fs) for _ in range(n_channels)])
+
+    def _generate_like(self, signal: np.ndarray, fs: float) -> np.ndarray:
+        """Synthesize noise with the shape of a 1-D or (channels, samples) signal."""
+        if signal.ndim == 2:
+            return self.generate_multichannel(signal.shape[0], signal.shape[1], fs)
+        return self.generate(len(signal), fs)
+
+    def apply(self, signal: np.ndarray, fs: float) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Add this noise to a signal at its own amplitude.
+
+        Parameters
+        ----------
+        signal : np.ndarray
+            Signal array of shape (n_samples,) or (n_channels, n_samples).
+        fs : float
+            Sampling frequency in Hz.
+
+        Returns
+        -------
+        Tuple[np.ndarray, np.ndarray]
+            (noisy_signal, noise)
+        """
+        noise = self._generate_like(signal, fs)
+        return signal + noise, noise
+
+    def describe_parameters(self) -> Dict[str, Any]:
+        """
+        Return the plain settings of this noise model, including its configuration fields.
+
+        Besides simple values the result holds small arrays such as a coupling matrix as
+        lists, so it can be stored next to a record in any of the export formats.
+        """
+        params: Dict[str, Any] = {}
+        for name, value in self.__dict__.items():
+            if name.startswith('_'):
+                continue
+            if isinstance(value, np.ndarray) and value.size <= 10000 and value.dtype != object:
+                params[name] = value.tolist()
+            elif isinstance(value, Enum):
+                params[name] = value.value
+            elif isinstance(value, (bool, int, float, str, type(None), np.generic, list, tuple, dict)):
+                params[name] = value
+        config = getattr(self, 'config', None)
+        if is_dataclass(config) and not isinstance(config, type):
+            params.update(asdict(config))
+        return params
+
+    @staticmethod
+    def _resolve_config(config: Any, config_class: type, kwargs: Dict[str, Any]) -> Any:
+        """
+        Build the validated configuration of a noise model.
+
+        Without `config`, the keyword arguments are its fields. Next to a `config`, they
+        override single fields of a copy; the caller's object stays unchanged.
+        """
+        from biosignal_simulator.utils.validation import validate_config
+        if config is None:
+            return config_class(**kwargs)
+        if not isinstance(config, config_class):
+            raise TypeError(f"config must be a {config_class.__name__}, got {type(config).__name__}.")
+        if kwargs:
+            return replace(config, **kwargs)
+        validate_config(config)
+        return config
+
     def reset_rng(self) -> None:
         """Reset the random number generator using the original seed."""
         self.rng = np.random.default_rng(self.seed)
@@ -867,34 +1013,9 @@ class BaseNoiseModel(ABC):
         np.ndarray
             Noise array matching the shape of `signal`, scaled to the target SNR.
         """
-        # Generate raw noise matching the shape of signal
-        if signal.ndim == 2:
-            n_ch, n_samples = signal.shape
-            noise_raw = np.zeros_like(signal)
-            for c in range(n_ch):
-                noise_raw[c] = self.generate(n_samples, fs)
-        else:
-            n_samples = len(signal)
-            noise_raw = self.generate(n_samples, fs)
-            
-        # Calculate signal and noise power
-        p_signal = np.mean(np.square(signal))
-        p_noise_raw = np.mean(np.square(noise_raw))
-        
-        if p_signal <= 1e-15:
-            p_signal = 1e-15
-        if p_noise_raw <= 1e-15:
-            return noise_raw  # Already virtually zero noise
-            
-        # B-10 FIX: p_noise_target can underflow to 0.0 for very high SNR values
-        # (e.g. snr_db=150 → 10^15 divisor → underflow for small p_signal).
-        # Clamp to a minimum noise floor to prevent silent zero-noise output.
-        _MIN_NOISE_POWER = 1e-30
-        p_noise_target = max(p_signal / (10.0 ** (snr_db / 10.0)), _MIN_NOISE_POWER)
-        scale = np.sqrt(p_noise_target / p_noise_raw)
-        
-        return noise_raw * scale
-        
+        noise = self._generate_like(signal, fs)
+        return noise * snr_gain(noise, signal, snr_db)
+
     def generate_batch(self, n_samples: int, fs: float, batch_size: int) -> np.ndarray:
         """
         Generate multiple independent noise realizations.

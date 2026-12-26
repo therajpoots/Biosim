@@ -22,10 +22,25 @@ Mathematical Formulations:
        SNR is evaluated independently at each subband level to characterize band-specific noise.
 """
 
-from typing import Optional, Union, List, Dict
+from typing import Optional, Dict
 import numpy as np
 from scipy import signal as sp_signal
-from biosignal_simulator.core.math_utils import bandpower
+from biosignal_simulator.core.math_utils import bandpower, zero_phase_sosfilt
+
+
+def _power_ratio_db(p_signal: float, p_noise: float) -> float:
+    """
+    Power ratio in dB, limited to +/-100 dB.
+
+    The limits stand for a practically noise-free or signal-free input. They depend only
+    on the ratio, so a record in volts gets the same value as one in millivolts.
+    """
+    if p_noise <= 0.0:
+        return 100.0
+    if p_signal <= 0.0:
+        return -100.0
+    return float(np.clip(10.0 * np.log10(p_signal / p_noise), -100.0, 100.0))
+
 
 def compute_snr_wideband(clean: np.ndarray, noisy: np.ndarray, fs: float) -> float:
     """
@@ -43,17 +58,10 @@ def compute_snr_wideband(clean: np.ndarray, noisy: np.ndarray, fs: float) -> flo
     Returns
     -------
     float
-        Achieved SNR in dB. Returns 100.0 if virtually noise-free, -100.0 if clean power is zero.
+        Achieved SNR in dB, limited to [-100, 100]: 100.0 if virtually noise-free, -100.0 if
+        the clean power is zero. The power of a 2-D array is averaged over all channels.
     """
-    p_sig = np.mean(clean ** 2)
-    p_noise = np.mean((noisy - clean) ** 2)
-    
-    if p_noise <= 1e-15:
-        return 100.0
-    if p_sig <= 1e-15:
-        return -100.0
-        
-    return float(10.0 * np.log10(p_sig / p_noise))
+    return _power_ratio_db(np.mean(clean ** 2), np.mean((noisy - clean) ** 2))
 
 
 def compute_snr_segmental(
@@ -147,9 +155,13 @@ def compute_snr_narrowband(
     if low >= high:
         raise ValueError("fmin must be less than fmax and both must be in range (0, fs/2).")
         
-    b, a = sp_signal.butter(4, [low / nyq, high / nyq], btype='bandpass')
-    clean_filt = sp_signal.filtfilt(b, a, clean)
-    noisy_filt = sp_signal.filtfilt(b, a, noisy)
+    sos = sp_signal.butter(4, [low / nyq, high / nyq], btype='bandpass', output='sos')
+    # Mirror the signals at both ends for three periods of the lower band edge. With the
+    # default padding the filter starts from the level of the first sample, and in noisy
+    # signals this transient can outweigh the content of the band.
+    padlen = int(3.0 * fs / low)
+    clean_filt = zero_phase_sosfilt(sos, clean, padlen, padtype='even')
+    noisy_filt = zero_phase_sosfilt(sos, noisy, padlen, padtype='even')
     
     return compute_snr_wideband(clean_filt, noisy_filt, fs)
 
@@ -173,7 +185,7 @@ def compute_snr_spectral(
     fs : float
         Sampling frequency in Hz.
     fmin : Optional[float]
-        Low cutoff for integration. If None, starts at 0 Hz (excluding DC).
+        Low cutoff for integration. If None, starts at the first bin above DC.
     fmax : Optional[float]
         High cutoff for integration. If None, integrates up to Nyquist.
         
@@ -187,36 +199,25 @@ def compute_snr_spectral(
         results = [compute_snr_spectral(clean[c], noisy[c], fs, fmin, fmax) for c in range(n_ch)]
         return float(np.mean(results))
         
-    # Calculate PSD of clean signal and error/noise signal
     nperseg = min(512, len(clean))
-    f, psd_clean = sp_signal.welch(clean, fs=fs, nperseg=nperseg)
-    f, psd_noise = sp_signal.welch(noisy - clean, fs=fs, nperseg=nperseg)
-    
-    low = fmin if fmin is not None else 0.5  # default to exclude DC
-    high = fmax if fmax is not None else (0.5 * fs)
-    
-    mask = (f >= low) & (f <= high)
-    if not np.any(mask):
-        return compute_snr_wideband(clean, noisy, fs)
-        
-    # Integrate PSDs using trapezoidal rule
-    from scipy.integrate import trapezoid
-    p_sig_spectral = trapezoid(psd_clean[mask], f[mask])
-    p_noise_spectral = trapezoid(psd_noise[mask], f[mask])
-    
-    if p_noise_spectral <= 1e-15:
-        return 100.0
-    if p_sig_spectral <= 1e-15:
-        return -100.0
-        
-    return float(10.0 * np.log10(p_sig_spectral / p_noise_spectral))
+    low = fmin if fmin is not None else fs / nperseg
+    high = min(fmax, 0.5 * fs) if fmax is not None else 0.5 * fs
+    if low >= high:
+        raise ValueError(f"No frequencies between fmin={low:g} Hz and fmax={high:g} Hz at fs={fs:g} Hz.")
+
+    # Use longer segments when the band is narrow compared with the frequency resolution
+    nperseg = max(nperseg, int(np.ceil(8.0 * fs / (high - low))))
+    return _power_ratio_db(
+        bandpower(clean, fs, low, high, nperseg=nperseg),
+        bandpower(noisy - clean, fs, low, high, nperseg=nperseg),
+    )
 
 
 def compute_snr_adaptive(noisy: np.ndarray, fs: float, window_s: float = 2.0) -> float:
     """
     Estimate the SNR from the noisy signal alone without a clean reference (blind estimation).
     
-    Uses running minimum statistics over a sliding window to isolate the noise floor floor.
+    Uses running minimum statistics over a sliding window to isolate the noise floor.
     
     Parameters
     ----------
@@ -240,7 +241,8 @@ def compute_snr_adaptive(noisy: np.ndarray, fs: float, window_s: float = 2.0) ->
     n_samples = len(noisy)
     win_len = int(np.round(window_s * fs))
     if win_len <= 10:
-        win_len = min(100, n_samples)
+        win_len = 100
+    win_len = min(win_len, n_samples)
         
     # Compute running local variance (power profile) of the signal
     squared = np.square(noisy - np.mean(noisy))
@@ -272,14 +274,11 @@ def compute_snr_adaptive(noisy: np.ndarray, fs: float, window_s: float = 2.0) ->
         p_noise_est = np.min(valid_variance)
         
     # Bounding checks
-    if p_noise_est <= 1e-15:
-        p_noise_est = 1e-15
-        
     p_sig_est = p_total - p_noise_est
-    if p_sig_est <= 1e-15:
+    if p_sig_est <= 0.0:
         return -20.0  # Assumes extremely noisy state
-        
-    return float(10.0 * np.log10(p_sig_est / p_noise_est))
+
+    return max(-20.0, _power_ratio_db(p_sig_est, p_noise_est))
 
 
 def compute_snr_wavelet(

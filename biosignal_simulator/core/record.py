@@ -7,11 +7,12 @@ This module provides:
    along with calibration details, achieved SNR, and automatic signal quality checks.
 """
 
-from dataclasses import dataclass, field, asdict
-from typing import Dict, Any, Optional, Tuple, List
+from dataclasses import dataclass, field, asdict, is_dataclass
+from enum import Enum
+from typing import Dict, Any, Optional
 import json
 import numpy as np
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import uuid as uuid_tool
 
 # Import mathematical and statistical utilities
@@ -27,6 +28,44 @@ from biosignal_simulator.core.math_utils import (
     compute_ssim_1d,
     compute_snr_components
 )
+
+
+#: Amplitude unit of the signals produced by the generators
+SIGNAL_UNITS: Dict[str, str] = {
+    "ecg": "mV",
+    "eeg": "uV",
+    "emg": "uV",
+    "ppg": "a.u.",
+    "eda": "uS",
+    "resp": "a.u.",
+}
+
+
+def to_serializable(value: Any) -> Any:
+    """
+    Convert parameters and metadata to plain JSON types.
+
+    Handles nested containers, NumPy scalars and arrays, enums, dataclasses and
+    dates. Anything else is stored as its ``repr`` so that a record can always be
+    written, with a readable trace of the original object.
+    """
+    if is_dataclass(value) and not isinstance(value, type):
+        return to_serializable(asdict(value))
+    if isinstance(value, Enum):
+        return to_serializable(value.value)
+    if isinstance(value, dict):
+        return {str(k): to_serializable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [to_serializable(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return to_serializable(value.tolist())
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    return repr(value)
 
 @dataclass
 class SignalRecordMetadata:
@@ -109,6 +148,8 @@ class SignalRecord:
         Configuration parameters used for each applied noise model.
     snr_db : Optional[float]
         Post-hoc calculated SNR in dB.
+    target_snr_db : Optional[Any]
+        Requested SNR in dB, or the description of an SNR schedule.
     metadata : Dict[str, Any]
         Additional custom user-provided annotations or attributes.
     quality_flags : Dict[str, bool]
@@ -139,7 +180,13 @@ class SignalRecord:
         ValueError
             If array shapes do not match or are inconsistent with fs.
         """
+        self.fs = float(self.fs)
+        if self.snr_db is not None:
+            self.snr_db = float(self.snr_db)
+
         # Type and dimensionality checks
+        if not isinstance(self.t, np.ndarray):
+            self.t = np.array(self.t, dtype=np.float64)
         if not isinstance(self.clean, np.ndarray):
             self.clean = np.array(self.clean, dtype=np.float64)
         if not isinstance(self.noisy, np.ndarray):
@@ -168,7 +215,8 @@ class SignalRecord:
                 f"but signal arrays have {sig_len} points."
             )
             
-        # Check noise components
+        # Check noise components (on a copy: the caller's dictionary stays as it is)
+        self.noise_components = dict(self.noise_components)
         for name, noise_arr in list(self.noise_components.items()):
             if not isinstance(noise_arr, np.ndarray):
                 self.noise_components[name] = np.array(noise_arr, dtype=np.float64)
@@ -194,8 +242,9 @@ class SignalRecord:
             user_notes=str(self.metadata.get("notes", ""))
         )
         
-        # Calculate detailed quality metrics
-        self._calculate_quality_metrics()
+        # Calculate detailed quality metrics; they are NaN for signals with NaN or infinite samples
+        with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
+            self._calculate_quality_metrics()
         
         # Automatically scan signal quality
         self.quality_flags = self._compute_quality_flags()
@@ -290,16 +339,22 @@ class SignalRecord:
     def _compute_quality_flags(self) -> Dict[str, bool]:
         """
         Check signal arrays for saturation, flatlines, gaps, and anomalous drift.
-        
+
+        Every channel is checked separately; a flag is raised when any channel fails.
+
         Evaluated indicators:
         - `has_nan`: True if any value is NaN.
         - `has_inf`: True if any value is Infinite.
         - `is_clipped`: True if signal hits extreme saturation limits.
         - `has_dc_offset`: True if average amplitude exceeds 15% of standard deviation.
+          The tonic level of EDA is part of the signal, so only an offset relative to
+          the clean reference counts there.
         - `too_noisy`: True if post-hoc SNR drops below -5.0 dB.
         - `is_flatline`: True if signal variance is near-zero (sensor detached or dead).
-        - `has_high_kurtosis`: True if excess kurtosis exceeds 8.0, indicating spikes.
-        
+        - `has_high_kurtosis`: True if excess kurtosis exceeds 8.0 and is at least 1.5
+          times that of the clean reference, indicating spikes. A clean ECG already has
+          a high kurtosis because of its narrow QRS complexes.
+
         Returns
         -------
         Dict[str, bool]
@@ -314,53 +369,49 @@ class SignalRecord:
             "is_flatline": False,
             "has_high_kurtosis": False
         }
-        
+
         if flags["has_nan"] or flags["has_inf"]:
             return flags
-            
-        # Clipping (saturation) detection
-        # B-09 FIX: Use consecutive-sample flatness (>=3 samples in a row at extrema)
-        # instead of raw proximity to max/min, to avoid false positives on periodic signals.
-        # Flatten to 1D for the diff/consecutive checks (works for 1D and 2D signals alike).
-        noisy_flat = self.noisy.ravel()
-        max_val = float(np.max(noisy_flat))
-        min_val = float(np.min(noisy_flat))
-        
-        if max_val - min_val > 1e-3:
-            tol = 1e-4 * (max_val - min_val)
-            diffs = np.abs(np.diff(noisy_flat))
-            is_flat = diffs < 1e-10
-            # Consecutive flatness: at least 3 flat steps in a row
-            has_consecutive_flat = is_flat[:-1] & is_flat[1:]
-            flat_runs = np.zeros(len(noisy_flat), dtype=bool)
-            flat_runs[:-2] |= has_consecutive_flat
-            flat_runs[1:-1] |= has_consecutive_flat
-            flat_runs[2:] |= has_consecutive_flat
-            
-            top_clip = np.sum((noisy_flat >= max_val - tol) & flat_runs)
-            bot_clip = np.sum((noisy_flat <= min_val + tol) & flat_runs)
-            total_pts = noisy_flat.size
-            if top_clip > 0.001 * total_pts or bot_clip > 0.001 * total_pts:
-                flags["is_clipped"] = True
-            
-        # DC offset detection
-        mean_val = np.mean(self.noisy)
-        std_val = np.std(self.noisy)
-        if std_val > 1e-6 and abs(mean_val) > 0.15 * std_val:
-            flags["has_dc_offset"] = True
-            
-        # Flatline detection
-        if std_val <= 1e-6:
-            flags["is_flatline"] = True
-            
-        # Kurtosis checking (excess artifact detection)
-        if self.quality_metrics.get("noisy_kurtosis", 0.0) > 8.0:
-            flags["has_high_kurtosis"] = True
-            
+
+        has_tonic_level = self.signal_type.lower() == "eda"
+        for idx, (noisy, clean) in enumerate(zip(np.atleast_2d(self.noisy), np.atleast_2d(self.clean))):
+            # Clipping (saturation) detection
+            # B-09 FIX: Use consecutive-sample flatness (>=3 samples in a row at extrema)
+            # instead of raw proximity to max/min, to avoid false positives on periodic signals.
+            max_val, min_val = float(np.max(noisy)), float(np.min(noisy))
+            if max_val - min_val > 1e-9 and len(noisy) >= 3:
+                tol = 1e-4 * (max_val - min_val)
+                is_flat = np.abs(np.diff(noisy)) < 1e-6 * tol
+                # Consecutive flatness: at least 3 equal samples in a row
+                has_consecutive_flat = is_flat[:-1] & is_flat[1:]
+                flat_runs = np.zeros(len(noisy), dtype=bool)
+                flat_runs[:-2] |= has_consecutive_flat
+                flat_runs[1:-1] |= has_consecutive_flat
+                flat_runs[2:] |= has_consecutive_flat
+                top_clip = np.sum((noisy >= max_val - tol) & flat_runs)
+                bot_clip = np.sum((noisy <= min_val + tol) & flat_runs)
+                if max(top_clip, bot_clip) > 0.001 * len(noisy):
+                    flags["is_clipped"] = True
+
+            # DC offset and flatline detection
+            std_val = np.std(noisy)
+            offset = np.mean(noisy) - (np.mean(clean) if has_tonic_level else 0.0)
+            if std_val <= 1e-6:
+                flags["is_flatline"] = True
+            elif abs(offset) > 0.15 * std_val:
+                flags["has_dc_offset"] = True
+
+            # Kurtosis checking (excess artifact detection)
+            prefix = "" if self._n_channels == 1 else f"ch{idx}_"
+            noisy_kurtosis = self.quality_metrics.get(f"{prefix}noisy_kurtosis", 0.0)
+            clean_kurtosis = self.quality_metrics.get(f"{prefix}clean_kurtosis", 0.0)
+            if noisy_kurtosis > 8.0 and noisy_kurtosis > 1.5 * clean_kurtosis:
+                flags["has_high_kurtosis"] = True
+
         # Low SNR flag
         if self.snr_db is not None and self.snr_db < -5.0:
             flags["too_noisy"] = True
-            
+
         return flags
 
     @property
@@ -377,6 +428,11 @@ class SignalRecord:
     def n_samples(self) -> int:
         """Get the total number of digitized samples per channel."""
         return self._metadata_obj.n_samples
+
+    @property
+    def unit(self) -> str:
+        """Amplitude unit of the signal type: 'mV', 'uV', 'uS' or 'a.u.' (arbitrary units)."""
+        return SIGNAL_UNITS.get(self.signal_type.lower(), "a.u.")
 
     @property
     def is_valid(self) -> bool:
@@ -536,9 +592,9 @@ class SignalRecord:
             Target file path where the markdown report will be written.
         """
         lines = [
-            f"# Physiological Signal Simulation Quality Report",
-            f"",
-            f"## 1. General Metadata",
+            "# Physiological Signal Simulation Quality Report",
+            "",
+            "## 1. General Metadata",
             f"- **UUID**: {self._metadata_obj.uuid}",
             f"- **Timestamp**: {self._metadata_obj.timestamp}",
             f"- **Signal Type**: `{self.signal_type.upper()}`",
@@ -559,7 +615,7 @@ class SignalRecord:
             "has_dc_offset": "Significant DC baseline offset present (>15% standard deviation)",
             "too_noisy": "Achieved SNR is unacceptably low (below -5 dB)",
             "is_flatline": "Near-zero variance detected (sensor detached/dead signal)",
-            "has_high_kurtosis": "Excess kurtosis is unusually high (>8.0), indicating large artifact spikes"
+            "has_high_kurtosis": "Excess kurtosis is >8.0 and well above the clean reference, indicating artifact spikes"
         }
         
         for flag, failed in self.quality_flags.items():
@@ -583,7 +639,7 @@ class SignalRecord:
             f"## 4. Discrepancy & Distortion Analysis",
             f"- **Root Mean Square Error (RMSE)**: {self.quality_metrics.get('rmse', 0.0):.6f}",
             f"- **1-D Structural Similarity Index (SSIM)**: {self.quality_metrics.get('ssim_index', 0.0):.6f} *(1.0 indicates perfect structural identity)*",
-            f"- **Target SNR**: {self.signal_params.get('target_snr_db', 'N/A')} dB",
+            f"- **Target SNR**: {self._target_snr_text()}",
             f"- **Actual Signal-to-Noise Ratio (SNR)**: {f'{self.snr_db:.4f} dB' if self.snr_db is not None else 'N/A'}",
             f"",
             f"## 5. Noise Components Contribution Breakdown",
@@ -602,8 +658,15 @@ class SignalRecord:
         with open(filepath, 'w', encoding='utf-8') as f:
             f.write("\n".join(lines))
             
-    def summary(self) -> str:
+    def _target_snr_text(self) -> str:
+        """Readable form of the requested SNR: a level in dB, a schedule description, or 'N/A'."""
+        if self.target_snr_db is None:
+            return "N/A"
+        if isinstance(self.target_snr_db, (int, float, np.number)):
+            return f"{float(self.target_snr_db):g} dB"
+        return str(to_serializable(self.target_snr_db))
 
+    def summary(self) -> str:
         """
         Create a human-readable clinical summary string of the record.
         
@@ -612,7 +675,7 @@ class SignalRecord:
         str
             A detailed, multi-line format report.
         """
-        duration = self.t[-1] if len(self.t) > 0 else 0.0
+        duration = self.duration_s
         n_samples = len(self.t)
         
         lines = [
@@ -632,7 +695,7 @@ class SignalRecord:
             f"  Noisy RMS:  {self.quality_metrics.get('noisy_rms', 0.0):.4f}",
             f"  RMSE Error: {self.quality_metrics.get('rmse', 0.0):.4f}",
             f"  1-D SSIM:   {self.quality_metrics.get('ssim_index', 0.0):.4f}",
-            f"  Target SNR: {self.signal_params.get('target_snr_db', 'N/A')} dB",
+            f"  Target SNR: {self._target_snr_text()}",
             f"  Actual SNR: {f'{self.snr_db:.2f} dB' if self.snr_db is not None else 'N/A'}",
             "--------------------------------------------------",
             "Physiological Shape Properties:",
@@ -679,6 +742,32 @@ class SignalRecord:
         """
         from biosignal_simulator.io.exporters import BiosignalExporter
         return BiosignalExporter.export_dataframe(self)
+
+    def save(self, filepath: str) -> None:
+        """
+        Write this record to a file; the extension selects the format.
+
+        Parameters
+        ----------
+        filepath : str
+            Target path ending in .npz, .csv, .h5, .hdf5, .edf, .mat, .json, .json.gz or
+            .hea (WFDB, with the samples in a .dat file next to it).
+        """
+        from biosignal_simulator.io.exporters import save_record
+        save_record(self, filepath)
+
+    @classmethod
+    def load(cls, filepath: str) -> 'SignalRecord':
+        """
+        Read a record from a file; the extension selects the format (see `save`).
+
+        Parameters
+        ----------
+        filepath : str
+            Source file path.
+        """
+        from biosignal_simulator.io.exporters import load_record
+        return load_record(filepath)
 
     def to_csv(self, filepath: str) -> None:
         """
@@ -748,12 +837,13 @@ class SignalRecord:
             "clean": self.clean.tolist(),
             "noisy": self.noisy.tolist(),
             "noise_components": {k: v.tolist() for k, v in self.noise_components.items()},
-            "signal_params": self.signal_params,
-            "noise_params": self.noise_params,
+            "signal_params": to_serializable(self.signal_params),
+            "noise_params": to_serializable(self.noise_params),
             "snr_db": self.snr_db,
-            "metadata": self.metadata,
-            "quality_flags": self.quality_flags,
-            "quality_metrics": self.quality_metrics,
+            "target_snr_db": to_serializable(self.target_snr_db),
+            "metadata": to_serializable(self.metadata),
+            "quality_flags": to_serializable(self.quality_flags),
+            "quality_metrics": to_serializable(self.quality_metrics),
             "uuid": self._metadata_obj.uuid,
             "timestamp": self._metadata_obj.timestamp
         }
@@ -776,7 +866,7 @@ class SignalRecord:
         t = np.array(data["t"], dtype=np.float64)
         clean = np.array(data["clean"], dtype=np.float64)
         noisy = np.array(data["noisy"], dtype=np.float64)
-        noise_components = {k: np.array(v, dtype=np.float64) for k, v in data["noise_components"].items()}
+        noise_components = {k: np.array(v, dtype=np.float64) for k, v in data.get("noise_components", {}).items()}
         
         # Reconstruct standard fields
         record = cls(
@@ -789,6 +879,7 @@ class SignalRecord:
             signal_params=data.get("signal_params", {}),
             noise_params=data.get("noise_params", {}),
             snr_db=data.get("snr_db"),
+            target_snr_db=data.get("target_snr_db"),
             metadata=data.get("metadata", {}),
             quality_flags=data.get("quality_flags", {}),
             quality_metrics=data.get("quality_metrics", {})
