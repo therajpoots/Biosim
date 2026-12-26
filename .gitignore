@@ -122,3 +122,8 @@ Desktop.ini
 # Release notes
 release_notes.md
 
+# Files with default names written by `biosignal-sim interactive`
+wizard_sim_*
+
+# Unpacked source distributions
+biosignal_simulator-*/

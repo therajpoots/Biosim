@@ -8,6 +8,11 @@ import numpy as np
 import biosignal_simulator as bss
 from biosignal_simulator.cli import main, prompt_user
 
+@pytest.fixture(autouse=True)
+def work_in_tmp_dir(tmp_path, monkeypatch):
+    """Files with default names must not end up in the repository."""
+    monkeypatch.chdir(tmp_path)
+
 def test_prompt_user_inputs():
     # Test normal input conversion
     with patch('builtins.input', return_value="120.0"):
@@ -290,8 +295,7 @@ def test_cli_interactive(tmp_path):
         '',             # FS (default 250)
         '2.0',          # Duration
         '3.0',          # SCR frequency
-        'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n', # No noise models
-        'n',            # Scale to target SNR? (no)
+        'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n', # No noise models, so there is no SNR to set
         'json',         # Export format
         str(out_file_eda)
     ]

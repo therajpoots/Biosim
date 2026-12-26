@@ -177,7 +177,7 @@ def test_csv_roundtrip_multi_channel_absolute(multi_channel_record):
         assert np.isclose(imported.fs, multi_channel_record.fs)
 
 def test_csv_no_header_comments(single_channel_record):
-    """Verify that importing a CSV without comments uses default fallback values."""
+    """Verify that a CSV without comments gets its sampling rate from the time column."""
     with tempfile.TemporaryDirectory() as tmpdir:
         path = os.path.join(tmpdir, "record_no_header.csv")
         
@@ -194,7 +194,7 @@ def test_csv_no_header_comments(single_channel_record):
         # Reconstructed signal should still have correct arrays, but defaults for metadata
         assert np.allclose(imported.clean, single_channel_record.clean)
         assert imported.signal_type == 'unknown' # Default fallback
-        assert imported.fs == 250.0 # Default fallback
+        assert np.isclose(imported.fs, single_channel_record.fs)
 
 
 # =====================================================================

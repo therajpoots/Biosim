@@ -179,11 +179,12 @@ def test_eeg_config_defaults():
     cfg = EEGConfig()
     assert cfg.fs == 256.0
     assert cfg.duration_s == 10.0
-    assert 'alpha' in cfg.band_powers
-    assert cfg.background_1f_power == 0.3
+    # None selects the spectral profile of the state
+    assert cfg.band_powers is None
+    assert cfg.background_1f_power is None
+    assert cfg.amplitude_uv is None
     assert cfg.alpha_peak_hz == 10.0
     assert cfg.n_channels == 1
-    assert cfg.amplitude_uv == 50.0
     assert cfg.state == 'relaxed'
 
 def test_eeg_config_valid_bounds():
