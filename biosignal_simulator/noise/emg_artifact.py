@@ -35,13 +35,12 @@ Mathematical Formulation:
        where $\\eta$ is the fatigue rate parameter.
 """
 
-from typing import Optional, Union, List, Tuple
+from typing import Optional
 import numpy as np
 from scipy import signal as sp_signal
 from biosignal_simulator.noise.base import BaseNoiseModel
 from biosignal_simulator.core.config import EMGArtifactConfig
-from biosignal_simulator.core.math_utils import normalize_to_rms
-from biosignal_simulator.utils.validation import validate_config
+from biosignal_simulator.core.math_utils import filter_white_noise, normalize_to_rms
 
 class EMGArtifact(BaseNoiseModel):
     """
@@ -68,17 +67,16 @@ class EMGArtifact(BaseNoiseModel):
         tonic_amplitude : float
             Amplitude of continuous background muscle tension (tonic activity). Default is 0.05.
         fatigue_rate : float
-            Spectral compression rate representing muscle fatigue.
-            If > 0, the frequency spectrum of the EMG artifact shifts lower over time.
+            Spectral compression rate representing muscle fatigue, in 1/s: both cutoff
+            frequencies fall with exp(-fatigue_rate * t) while the amplitude stays the same.
             Default is 0.0 (no fatigue).
         **kwargs :
             Alternative parameters passed to EMGArtifactConfig if config is None.
         """
-        if config is None:
-            config = EMGArtifactConfig(**kwargs)
-        else:
-            validate_config(config)
-            
+        config = self._resolve_config(config, EMGArtifactConfig, kwargs)
+        if tonic_amplitude < 0.0 or fatigue_rate < 0.0:
+            raise ValueError("tonic_amplitude and fatigue_rate must be non-negative")
+
         super().__init__(seed=config.seed)
         self.config = config
         self.tonic_amplitude = tonic_amplitude
@@ -105,7 +103,6 @@ class EMGArtifact(BaseNoiseModel):
             
         t = np.arange(n_samples) / fs
         dur = n_samples / fs
-        nyq = 0.5 * fs
 
         # --- 1. Compute Activity Envelope (Tonic + Phasic Bursts) ---
         envelope = np.ones(n_samples) * self.tonic_amplitude
@@ -126,54 +123,11 @@ class EMGArtifact(BaseNoiseModel):
         # --- 2. Filter Raw Noise with Dynamic Fatigue Spectral Compression ---
         raw_noise = self.rng.normal(0.0, 1.0, size=n_samples)
         
-        f_low_init = max(0.1, self.config.fmin_hz)
-        f_high_init = min(self.config.fmax_hz, nyq - 0.1)
-        
         if self.fatigue_rate > 0.0:
-            # Time-varying filter simulation for muscle fatigue
-            # We partition the signal into small sliding blocks to apply different filter cutoffs
-            block_size = int(np.round(0.5 * fs))  # 500 ms blocks
-            if block_size < 10:
-                block_size = n_samples
-                
-            filtered_noise = np.zeros(n_samples)
-            num_blocks = int(np.ceil(n_samples / block_size))
-            
-            for b_idx in range(num_blocks):
-                start = b_idx * block_size
-                end = min(n_samples, (b_idx + 1) * block_size)
-                if start >= end:
-                    break
-                    
-                t_block = start / fs
-                # Compress cutoffs exponentially over time
-                decay_factor = np.exp(-self.fatigue_rate * t_block)
-                f_low = max(0.1, f_low_init * decay_factor)
-                f_high = max(f_low + 5.0, f_high_init * decay_factor)
-                
-                # Prevent cutoffs from escaping Nyquist boundaries
-                f_low = min(f_low, nyq - 10.0)
-                f_high = min(f_high, nyq - 5.0)
-                
-                block_raw = raw_noise[start:end]
-                if len(block_raw) > 5 and f_low < f_high:
-                    b_f, a_f = sp_signal.butter(4, [f_low / nyq, f_high / nyq], btype='bandpass')
-                    # Zero-phase filtering requires padding. If block is short, use simple lfilter
-                    pad_len = min(150, len(block_raw) // 3)
-                    if pad_len > 5:
-                        filtered_noise[start:end] = sp_signal.filtfilt(b_f, a_f, block_raw, padlen=pad_len)
-                    else:
-                        filtered_noise[start:end] = sp_signal.lfilter(b_f, a_f, block_raw)
-                else:
-                    filtered_noise[start:end] = block_raw
+            filtered_noise = self._fatiguing_noise(raw_noise, fs)
         else:
-            # Stationary bandpass filtering
-            if f_low_init < f_high_init:
-                b_f, a_f = sp_signal.butter(4, [f_low_init / nyq, f_high_init / nyq], btype='bandpass')
-                filtered_noise = sp_signal.filtfilt(b_f, a_f, raw_noise)
-            else:
-                filtered_noise = raw_noise
-                
+            filtered_noise = self._bandpass_noise(raw_noise, fs)
+
         # Normalize filtered signal to unit RMS
         filtered_noise = normalize_to_rms(filtered_noise, 1.0)
         
@@ -182,6 +136,36 @@ class EMGArtifact(BaseNoiseModel):
         
         # Scale to requested amplitude fraction
         return normalize_to_rms(emg_noise, self.config.amplitude_fraction)
+
+    def _bandpass_noise(self, white: np.ndarray, fs: float, compression: float = 1.0) -> np.ndarray:
+        """Limit white noise to the configured band, with both cutoffs scaled by `compression`."""
+        nyq = 0.5 * fs
+        low = max(0.1, self.config.fmin_hz * compression)
+        high = min(self.config.fmax_hz * compression, nyq - 0.1, 0.99 * nyq)
+        if low >= high:
+            return white  # The band lies above the Nyquist frequency
+        sos = sp_signal.butter(4, [low / nyq, high / nyq], btype='bandpass', output='sos')
+        return filter_white_noise(sos, white)
+
+    def _fatiguing_noise(self, white: np.ndarray, fs: float) -> np.ndarray:
+        """Band-limited noise whose band moves towards low frequencies block by block."""
+        n_samples = len(white)
+        # Overlapping 500 ms blocks, the last one flush with the end of the record
+        block = min(max(8, int(np.round(0.5 * fs))), n_samples)
+        starts = list(range(0, n_samples - block + 1, max(1, block // 2)))
+        if starts[-1] != n_samples - block:
+            starts.append(n_samples - block)
+
+        window = np.hanning(block + 2)[1:-1]  # Without the zeros at both ends
+        blended = np.zeros(n_samples)
+        weight = np.zeros(n_samples)
+        for start in starts:
+            segment = slice(start, start + block)
+            compression = np.exp(-self.fatigue_rate * start / fs)
+            filtered = normalize_to_rms(self._bandpass_noise(white[segment], fs, compression), 1.0)
+            blended[segment] += filtered * window
+            weight[segment] += window
+        return blended / weight
 
     def generate_multichannel(self, n_channels: int, n_samples: int, fs: float) -> np.ndarray:
         """

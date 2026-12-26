@@ -36,13 +36,12 @@ Mathematical Formulation:
        $$B_{\\text{trend}}(t) = \\sum_{d=0}^{D} c_d t_n^d \\quad \\text{where } c_d \\sim \\mathcal{N}(0, 1)$$
 """
 
-from typing import Optional, Union, List, Tuple
+from typing import Optional
 import numpy as np
 from scipy import signal as sp_signal
 from biosignal_simulator.noise.base import BaseNoiseModel
 from biosignal_simulator.core.config import BaselineWanderConfig
-from biosignal_simulator.core.math_utils import normalize_to_rms
-from biosignal_simulator.utils.validation import validate_config
+from biosignal_simulator.core.math_utils import filter_white_noise, normalize_to_rms, slow_fluctuation
 
 class BaselineWander(BaseNoiseModel):
     """
@@ -74,11 +73,7 @@ class BaselineWander(BaseNoiseModel):
         **kwargs :
             Alternative parameters passed to BaselineWanderConfig if config is None.
         """
-        if config is None:
-            config = BaselineWanderConfig(**kwargs)
-        else:
-            validate_config(config)
-            
+        config = self._resolve_config(config, BaselineWanderConfig, kwargs)
         super().__init__(seed=config.seed)
         self.config = config
         self.asymmetric_breathing = asymmetric_breathing
@@ -124,24 +119,18 @@ class BaselineWander(BaseNoiseModel):
             return np.empty(0, dtype=np.float64)
             
         t = np.arange(n_samples) / fs
-        dur = n_samples / fs
         nyq = 0.5 * fs
-        
+
         # --- 1. Respiratory Component ---
-        # A_resp(t) represents amplitude envelope fluctuations (lowpass filtered at 0.05 Hz)
-        raw_noise_1 = self.rng.normal(0.0, 1.0, size=n_samples)
-        b1, a1 = sp_signal.butter(2, min(0.05, nyq - 0.01) / nyq, btype='lowpass')
-        A_resp = 1.0 + 0.25 * sp_signal.filtfilt(b1, a1, raw_noise_1)
-        
-        # Frequency drift integrated to produce phase drift
-        raw_noise_2 = self.rng.normal(0.0, 1.0, size=n_samples)
-        b2, a2 = sp_signal.butter(2, min(0.02, nyq - 0.005) / nyq, btype='lowpass')
-        freq_drift = self.config.f_resp_variation * sp_signal.filtfilt(b2, a2, raw_noise_2)
-        phase_drift = 2.0 * np.pi * np.cumsum(freq_drift) / fs
-        
-        f_resp = self.config.f_resp_hz
-        phase = 2.0 * np.pi * f_resp * t + phase_drift
-        
+        # A_resp(t) represents amplitude envelope fluctuations of about 25 % below 0.05 Hz
+        A_resp = 1.0 + 0.25 * slow_fluctuation(self.rng, n_samples, fs, cutoff_hz=0.05)
+        A_resp = np.clip(A_resp, 0.0, None)
+
+        # Slow variation of the breathing rate, integrated to a phase
+        freq_drift = self.config.f_resp_variation * slow_fluctuation(self.rng, n_samples, fs, cutoff_hz=0.02)
+        phase = self.rng.uniform(0.0, 2.0 * np.pi)
+        phase += 2.0 * np.pi * (self.config.f_resp_hz * t + np.cumsum(freq_drift) / fs)
+
         if self.asymmetric_breathing:
             # Model asymmetric breathing: inspiration is faster than expiration
             # We shape the phase using a nonlinear wrapping function
@@ -163,55 +152,31 @@ class BaselineWander(BaseNoiseModel):
         else:
             bw_resp = A_resp * np.sin(phase)
             
-        bw_resp = normalize_to_rms(bw_resp, 1.0)
-
         # --- 2. Low-Frequency Stochastic Drift ---
-        # Generate Brownian motion (random walk)
-        raw_walk = np.cumsum(self.rng.normal(0.0, 1.0, size=n_samples))
-        
-        # Apply ultra-low-frequency bandpass filter [0.005, 0.05] Hz
-        low_cut = 0.005
-        high_cut = 0.05
-        low_cut = max(1e-4, min(low_cut, nyq - 0.02))
-        high_cut = min(high_cut, nyq - 0.01)
-        
-        if low_cut < high_cut:
-            b_bp, a_bp = sp_signal.butter(2, [low_cut / nyq, high_cut / nyq], btype='bandpass')
-            lf_drift = sp_signal.filtfilt(b_bp, a_bp, raw_walk)
-        else:
-            # Fallback if sampling frequency is extremely small
-            lf_drift = raw_walk - np.mean(raw_walk)
-            
-        lf_drift = normalize_to_rms(lf_drift, 1.0)
+        # Random walk (integrated white noise) limited to [0.005, 0.05] Hz
+        high_cut = min(0.05, 0.9 * nyq)
+        low_cut = 0.1 * high_cut
+        sos = sp_signal.butter(2, [low_cut / nyq, high_cut / nyq], btype='bandpass', output='sos')
+        lf_drift = np.cumsum(filter_white_noise(sos, self.rng.normal(0.0, 1.0, size=n_samples)))
 
         # --- 3. Slow Trend ---
+        slow_trend = np.zeros(n_samples)
         degree = self.config.trend_degree
         if degree >= 0:
             # Normalize time to [-1, 1] to ensure numerical stability during polynomial evaluation
-            t_norm = (t - dur / 2.0) / (dur / 2.0) if dur > 0 else t
             coeffs = self.rng.normal(0.0, 1.0, size=degree + 1)
-            slow_trend = np.zeros_like(t)
-            for d in range(degree + 1):
-                slow_trend += coeffs[d] * (t_norm ** d)
-            slow_trend = normalize_to_rms(slow_trend, 1.0)
-        else:
-            slow_trend = np.zeros_like(t)
+            slow_trend = np.polynomial.polynomial.polyval(np.linspace(-1.0, 1.0, n_samples), coeffs)
 
         # --- Combine Components ---
-        w_resp = self.config.resp_fraction
-        w_drift = self.config.drift_fraction
-        w_trend = self.config.trend_fraction
-        
-        total_w = w_resp + w_drift + w_trend
-        if total_w <= 0:
-            total_w = 1.0
-            
-        combined = (
-            (w_resp / total_w) * bw_resp +
-            (w_drift / total_w) * lf_drift +
-            (w_trend / total_w) * slow_trend
-        )
-        
+        # Each one has zero mean and unit RMS, so the fractions are their actual weights
+        combined = np.zeros(n_samples)
+        for weight, component in (
+            (self.config.resp_fraction, bw_resp),
+            (self.config.drift_fraction, lf_drift),
+            (self.config.trend_fraction, slow_trend),
+        ):
+            combined += weight * normalize_to_rms(component - np.mean(component), 1.0)
+
         # Center the output and scale to target amplitude
         combined_centered = combined - np.mean(combined)
         return normalize_to_rms(combined_centered, self.config.amplitude)

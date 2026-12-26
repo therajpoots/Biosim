@@ -33,10 +33,9 @@ Mathematical Formulation:
        $$n_k(t) = L_{c,k} \\cdot n_c(t)$$
 """
 
-from typing import List, Dict, Any, Optional, Tuple, Union
+from typing import List, Dict, Any, Optional, Union
 import numpy as np
 from biosignal_simulator.core.base import BaseNoiseModel
-from biosignal_simulator.core.math_utils import normalize_to_rms
 
 class ArtifactInjector:
     """
@@ -83,7 +82,8 @@ class ArtifactInjector:
         artifact : BaseNoiseModel
             The noise model generator.
         timestamps_s : List[float] or np.ndarray
-            Midpoint or start timestamps (seconds) where the artifact events occur.
+            Start times (seconds) of the artifact events. An event that reaches beyond the
+            start or the end of the record is cut off there.
         duration_s : float
             Total duration of each injected event segment in seconds. Must be > 0.
         amplitude_scale : float
@@ -142,15 +142,14 @@ class ArtifactInjector:
             return np.empty(0, dtype=np.float64)
             
         n_samples = clean_signal.shape[-1]
-        t = np.arange(n_samples) / fs
-        noisy = clean_signal.copy()
+        noisy = np.array(clean_signal, dtype=np.float64)
         
         # Check dimensionality
         is_multichannel = clean_signal.ndim == 2
         n_channels = clean_signal.shape[0] if is_multichannel else 1
         
         # We will accumulate injected noise in a separate array to handle overlaps properly
-        injected_noise_matrix = np.zeros_like(clean_signal)
+        injected_noise_matrix = np.zeros_like(noisy)
         
         for inj in self.injections:
             art = inj['artifact']
@@ -169,50 +168,29 @@ class ArtifactInjector:
             if target_ch is None:
                 target_ch = list(range(n_channels))
                 
-            # Check for special rate overrides (e.g. ImpulseNoise needs at least 1 spike in dur)
-            from biosignal_simulator.noise.impulse import ImpulseNoise
-            original_rate = None
-            if isinstance(art, ImpulseNoise) and art.config.rate_hz == 0.0:
-                original_rate = art.config.rate_hz
-                art.config.rate_hz = 1.0 / dur
-                
-            # B-03 FIX: create jitter RNG once outside the loop \u2014 was re-seeded per iteration
+            # B-03 FIX: create jitter RNG once outside the loop, not once per event
             jitter_rng = np.random.default_rng(art.seed) if jitter > 0.0 else None
-            
+            window = amp_scale * self._compute_tukey_window(np.arange(n_sub) / fs, dur, fade_in, fade_out)
+
             # Process each trigger timestamp
-            for t_trig in inj['timestamps']:
-                # Apply random time jitter
+            for t_ev in inj['timestamps']:
                 if jitter > 0.0:
-                    t_ev = t_trig + jitter_rng.normal(0.0, jitter)
-                else:
-                    t_ev = t_trig
-                    
-                start_idx = int(np.round(t_ev * fs))
-                end_idx = min(n_samples, start_idx + n_sub)
-                
-                if start_idx >= n_samples or end_idx <= 0:
+                    t_ev = t_ev + jitter_rng.normal(0.0, jitter)
+
+                # Part of the event inside the record
+                event_start = int(np.round(t_ev * fs))
+                start_idx = max(0, event_start)
+                end_idx = min(n_samples, event_start + n_sub)
+                if start_idx >= end_idx:
                     continue
-                    
-                sub_len = end_idx - start_idx
-                # Generate base noise segment
-                sub_noise = art.generate(sub_len, fs)
-                
-                # Apply raised-cosine fading window
-                t_sub = t[start_idx:end_idx]
-                t_rel = t_sub - t_ev
-                window = self._compute_tukey_window(t_rel, dur, fade_in, fade_out)
-                sub_noise_windowed = sub_noise * window * amp_scale
-                
-                # Apply to target channels
+
+                event = self._draw_event(art, n_sub, fs) * window
+                visible = event[start_idx - event_start:end_idx - event_start]
                 if is_multichannel:
                     for ch in target_ch:
-                        injected_noise_matrix[ch, start_idx:end_idx] += sub_noise_windowed
+                        injected_noise_matrix[ch, start_idx:end_idx] += visible
                 else:
-                    injected_noise_matrix[start_idx:end_idx] += sub_noise_windowed
-                    
-            # Restore overridden rate
-            if original_rate is not None:
-                art.config.rate_hz = original_rate
+                    injected_noise_matrix[start_idx:end_idx] += visible
 
         # --- Apply Spatial Coupling Leakage ---
         if is_multichannel and self.spatial_coupling is not None:
@@ -228,6 +206,30 @@ class ArtifactInjector:
             noisy += injected_noise_matrix
             
         return noisy
+
+    @staticmethod
+    def _draw_event(artifact: BaseNoiseModel, n_samples: int, fs: float) -> np.ndarray:
+        """
+        Generate the noise of one event.
+
+        Impulses arrive at random and usually miss a short segment. An impulse that is
+        injected at a certain time should be there, so the rate is raised if necessary.
+        """
+        from biosignal_simulator.noise.impulse import ImpulseNoise
+        event = artifact.generate(n_samples, fs)
+        if not isinstance(artifact, ImpulseNoise) or np.any(event):
+            return event
+
+        configured_rate = artifact.config.rate_hz
+        try:
+            artifact.config.rate_hz = max(configured_rate, fs / n_samples)
+            for _ in range(100):
+                event = artifact.generate(n_samples, fs)
+                if np.any(event):
+                    break
+        finally:
+            artifact.config.rate_hz = configured_rate
+        return event
 
     def _compute_tukey_window(self, t_rel: np.ndarray, duration: float, rise_t: float, fall_t: float) -> np.ndarray:
         """Compute a raised-cosine fade-in/fade-out Tukey window."""

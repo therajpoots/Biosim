@@ -20,11 +20,10 @@ Mathematical Formulation:
        where $\\lambda$ is the arrival rate in spikes per second (Hz). Spike times $\\{\\tau_i\\}$ are
        drawn uniformly within the simulation duration.
 
-    2. Amplitude Distributions:
+    2. Amplitude Distribution:
        - Generalized Pareto Distribution (GPD): Heavy-tailed model for extreme transients:
          $$P(A; c, \\sigma) = \\frac{1}{\\sigma} \\left(1 + c \\frac{A}{\\sigma}\\right)^{-\\left(\\frac{1}{c} + 1\\right)}$$
-       - Cauchy Distribution: Modeling extremely heavy-tailed, infinite-variance impulses:
-         $$P(A; x_0, \\gamma) = \\frac{1}{\\pi \\gamma \\left(1 + \\left(\\frac{A - x_0}{\\gamma}\\right)^2\\right)}$$
+         For $c \\le 0$ an exponential distribution with mean $\\sigma$ is used.
 
     3. Pulse Shapes:
        - Dirac Delta (Single Sample): $h_i[n] = A_i \\cdot \\delta[n - n_i]$.
@@ -34,20 +33,20 @@ Mathematical Formulation:
          where $K_0$ is a normalization constant to ensure peak amplitude reaches $A_i$.
 """
 
-from typing import Optional, Union, List, Tuple
+import warnings
+from typing import Optional
 import numpy as np
-from scipy.stats import genpareto, cauchy
+from scipy.stats import genpareto
 from biosignal_simulator.noise.base import BaseNoiseModel
 from biosignal_simulator.core.config import ImpulseNoiseConfig
-from biosignal_simulator.utils.validation import validate_config
 
 class ImpulseNoise(BaseNoiseModel):
     """
     Impulsive and Transient Spike Noise Generator.
     
-    Synthesizes Poisson-distributed pulse spikes with variable amplitudes (Pareto, Cauchy),
-    polarities (positive, negative, bipolar), pulse shapes (Dirac, Gaussian, Double-Exponential),
-    and multi-channel spatial transmission.
+    Synthesizes Poisson-distributed pulse spikes with heavy-tailed (Pareto) amplitudes,
+    polarities (positive, negative, bipolar), pulse shapes (Dirac, Gaussian, Double-Exponential,
+    Rectangular, Triangular), and multi-channel spatial transmission.
     """
     
     def __init__(
@@ -67,7 +66,8 @@ class ImpulseNoise(BaseNoiseModel):
             Base configuration containing spike rate, amplitude shape/scale, and width.
         pulse_shape : str
             Spike profile shape: 'dirac', 'gaussian', 'double_exponential', 'rectangular', 'triangular'.
-            Default is 'gaussian'.
+            Default is 'gaussian'. A shape needs a `pulse_width_s` of at least one sampling
+            interval; shorter pulses (and the default width of 0) are single-sample spikes.
         rise_time_s : float
             Rise time constant in seconds (only used for 'double_exponential' pulses).
             Default is 0.005 s.
@@ -77,11 +77,7 @@ class ImpulseNoise(BaseNoiseModel):
         **kwargs :
             Alternative parameters passed to ImpulseNoiseConfig if config is None.
         """
-        if config is None:
-            config = ImpulseNoiseConfig(**kwargs)
-        else:
-            validate_config(config)
-            
+        config = self._resolve_config(config, ImpulseNoiseConfig, kwargs)
         super().__init__(seed=config.seed)
         self.config = config
         self.pulse_shape = pulse_shape.lower().strip()
@@ -101,6 +97,14 @@ class ImpulseNoise(BaseNoiseModel):
             
         if self.config.pulse_width_s < 0.0:
             raise ValueError("Pulse width 'pulse_width_s' must be non-negative.")
+
+        if self.config.pulse_width_s == 0.0 and self.pulse_shape not in {"dirac", "gaussian"}:
+            warnings.warn(
+                f"pulse_shape='{self.pulse_shape}' has no effect with pulse_width_s=0: "
+                "the spikes are one sample long. Set pulse_width_s to shape them.",
+                UserWarning,
+                stacklevel=3,
+            )
 
     def generate(self, n_samples: int, fs: float) -> np.ndarray:
         """
@@ -163,7 +167,7 @@ class ImpulseNoise(BaseNoiseModel):
         # --- 4. Synthesize Pulse Waveforms ---
         p_width = self.config.pulse_width_s
         
-        if self.pulse_shape == "dirac" or p_width <= 0.0:
+        if self.pulse_shape == "dirac" or p_width * fs < 1.0:
             # Ideal single-sample delta impulses
             for t_ev, amp in zip(spike_times, signed_amplitudes):
                 idx = int(np.round(t_ev * fs))
@@ -175,10 +179,13 @@ class ImpulseNoise(BaseNoiseModel):
             
             for t_ev, amp in zip(spike_times, signed_amplitudes):
                 # Optimize computation by only updating samples inside a localized window
-                half_width_samples = int(4.5 * sigma * fs) + 1
                 center_idx = int(np.round(t_ev * fs))
-                start_idx = max(0, center_idx - half_width_samples)
-                end_idx = min(n_samples, center_idx + half_width_samples + 1)
+                samples_before = samples_after = int(4.5 * sigma * fs) + 1
+                if self.pulse_shape == "double_exponential":
+                    # Starts at the event and decays with max(sigma, rise time)
+                    samples_after = int(10.0 * max(sigma, self.rise_time_s + 1e-4) * fs) + 1
+                start_idx = max(0, center_idx - samples_before)
+                end_idx = min(n_samples, center_idx + samples_after + 1)
                 
                 if start_idx >= end_idx:
                     continue
@@ -243,7 +250,7 @@ class ImpulseNoise(BaseNoiseModel):
             2-D noise array of shape (n_channels, n_samples).
         """
         if n_channels <= 0 or n_samples <= 0:
-            return np.empty((n_channels, 0), dtype=np.float64)
+            return np.empty((max(n_channels, 0), 0), dtype=np.float64)
             
         noise_matrix = np.zeros((n_channels, n_samples))
         
@@ -263,8 +270,8 @@ class ImpulseNoise(BaseNoiseModel):
                 for adj in adj_channels:
                     if 0 <= adj < n_channels:
                         # Introduce a tiny delay (1-2 samples) during leakage propagation
-                        delay_samples = self.rng.choice([1, 2])
-                        leak += np.roll(noise_matrix[adj], delay_samples) * self.spatial_leakage_factor
+                        delay_samples = int(self.rng.choice([1, 2]))
+                        leak[delay_samples:] += noise_matrix[adj][:-delay_samples] * self.spatial_leakage_factor
                         n_adj += 1
                 leaked_matrix[c] = noise_matrix[c] + (leak / n_adj if n_adj > 0 else 0.0)
             return leaked_matrix

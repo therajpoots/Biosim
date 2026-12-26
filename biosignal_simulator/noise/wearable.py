@@ -41,14 +41,13 @@ Physical and Physiological Context:
        or Cubic Spline interpolation.
 """
 
-from typing import Optional, List, Tuple, Union
+from typing import Optional, Tuple
 import numpy as np
-from scipy.interpolate import interp1d
+from scipy.interpolate import CubicSpline
 from biosignal_simulator.noise.base import BaseNoiseModel
 from biosignal_simulator.core.config import (
     SensorDetachmentConfig, ElectrodeDisplacementConfig, LightLeakageConfig, PacketLossConfig
 )
-from biosignal_simulator.utils.validation import validate_config
 
 class SensorDetachmentNoise(BaseNoiseModel):
     """
@@ -56,14 +55,14 @@ class SensorDetachmentNoise(BaseNoiseModel):
     
     Generates a transient voltage offset spike followed by complete signal suppression
     and high-amplitude flatline thermal/amplifier noise.
+
+    The model works in millivolts: `noise_level_uv` is converted to mV, and
+    `transient_amplitude` is the spike in mV. For signals in µV (EEG, EMG) enter both
+    values 1000 times larger.
     """
     
     def __init__(self, config: Optional[SensorDetachmentConfig] = None, **kwargs):
-        if config is None:
-            config = SensorDetachmentConfig(**kwargs)
-        else:
-            validate_config(config)
-            
+        config = self._resolve_config(config, SensorDetachmentConfig, kwargs)
         super().__init__(seed=config.seed)
         self.config = config
 
@@ -179,6 +178,9 @@ class ElectrodeDisplacementNoise(BaseNoiseModel):
     
     Generates sudden step changes in DC baseline offset paired with localized high-frequency
     contact friction bursts and step-wise increases in baseline thermal noise levels.
+
+    The contact noise (0.05) and the friction bursts (0.8) have fixed amplitudes that suit
+    signals in millivolts. Use a target SNR in `SignalMixer` for signals in other units.
     """
     
     def __init__(
@@ -195,15 +197,12 @@ class ElectrodeDisplacementNoise(BaseNoiseModel):
         config : Optional[ElectrodeDisplacementConfig]
             Base configuration containing displacement times, shift amplitudes, and noise increments.
         burst_frequency_hz : float
-            Frictional oscillation frequency during contact shifts. Default is 40.0 Hz.
+            Frictional oscillation frequency during contact shifts. Default is 40.0 Hz,
+            limited to 45 % of the sampling rate.
         **kwargs :
             Alternative parameters passed to ElectrodeDisplacementConfig if config is None.
         """
-        if config is None:
-            config = ElectrodeDisplacementConfig(**kwargs)
-        else:
-            validate_config(config)
-            
+        config = self._resolve_config(config, ElectrodeDisplacementConfig, kwargs)
         super().__init__(seed=config.seed)
         self.config = config
         self.burst_frequency_hz = burst_frequency_hz
@@ -257,12 +256,13 @@ class ElectrodeDisplacementNoise(BaseNoiseModel):
         
         # 3. Frictional burst pops at each displacement event (vectorised per event)
         burst_amp = 0.8
+        burst_frequency = min(self.burst_frequency_hz, 0.45 * fs)
         for ev_t in s_times:
             t_rel = t - ev_t
             burst_mask = (t_rel >= 0.0) & (t_rel < 0.3)
             if np.any(burst_mask):
                 noise[burst_mask] += (burst_amp
-                    * np.sin(2.0 * np.pi * self.burst_frequency_hz * t[burst_mask])
+                    * np.sin(2.0 * np.pi * burst_frequency * t[burst_mask])
                     * np.exp(-t_rel[burst_mask] / 0.05))
                     
         return noise
@@ -273,15 +273,13 @@ class LightLeakageNoise(BaseNoiseModel):
     PPG Ambient Light Leakage Noise Simulator.
     
     Generates AC line frequency light flicker (100 Hz or 120 Hz) modulated by
-    low-frequency movements (respiration/motion) and slow daylight drift.
+    low-frequency movements (respiration/motion) and slow daylight drift. The phases of
+    all oscillations are random. Flicker above the Nyquist frequency is left out, so at a
+    sampling rate of 200 Hz or less only the daylight drift remains.
     """
     
     def __init__(self, config: Optional[LightLeakageConfig] = None, **kwargs):
-        if config is None:
-            config = LightLeakageConfig(**kwargs)
-        else:
-            validate_config(config)
-            
+        config = self._resolve_config(config, LightLeakageConfig, kwargs)
         super().__init__(seed=config.seed)
         self.config = config
 
@@ -312,28 +310,23 @@ class LightLeakageNoise(BaseNoiseModel):
         f_line = self.config.f_line_hz
         harm = self.config.harmonic_leakage
         
+        phases = self.rng.uniform(0.0, 2.0 * np.pi, size=5)
+
         # 1. Modulating envelope representing sensor seal deformation (respiration/motion cycles)
-        envelope = 1.0 + 0.45 * np.sin(2.0 * np.pi * f_mod * t)
+        envelope = 1.0 + 0.45 * np.sin(2.0 * np.pi * f_mod * t + phases[0])
         
         # 2. Indoor AC grid flicker (flickers at 2 * f_line due to rectification cycles)
         f_flicker = 2.0 * f_line
         
-        # Fundamental flicker component (aliased if above Nyquist)
+        # Fundamental (2 * f_line) and the harmonics at 4 and 6 * f_line
         flicker = np.zeros(n_samples)
-        if f_flicker < nyq:
-            flicker += amp * np.sin(2.0 * np.pi * f_flicker * t)
-            
-        # First harmonic (4 * f_line)
-        if 2.0 * f_flicker < nyq:
-            flicker += amp * harm * np.sin(2.0 * np.pi * (2.0 * f_flicker) * t)
-            
-        # Second harmonic (6 * f_line)
-        if 3.0 * f_flicker < nyq:
-            flicker += amp * (harm * 0.3) * np.sin(2.0 * np.pi * (3.0 * f_flicker) * t)
+        for order, level in ((1, 1.0), (2, harm), (3, 0.3 * harm)):
+            if order * f_flicker < nyq:
+                flicker += amp * level * np.sin(2.0 * np.pi * order * f_flicker * t + phases[order])
             
         # 3. Slow diurnal baseline drift ( daylight changes or walking through shadows )
         # Frequency around 0.02 Hz
-        daylight_drift = 0.3 * amp * np.sin(2.0 * np.pi * 0.02 * t)
+        daylight_drift = 0.3 * amp * np.sin(2.0 * np.pi * 0.02 * t + phases[4])
         
         # Combine components
         return flicker * envelope + daylight_drift
@@ -348,11 +341,7 @@ class PacketLossNoise(BaseNoiseModel):
     """
     
     def __init__(self, config: Optional[PacketLossConfig] = None, **kwargs):
-        if config is None:
-            config = PacketLossConfig(**kwargs)
-        else:
-            validate_config(config)
-            
+        config = self._resolve_config(config, PacketLossConfig, kwargs)
         super().__init__(seed=config.seed)
         self.config = config
 
@@ -391,97 +380,70 @@ class PacketLossNoise(BaseNoiseModel):
         Tuple[np.ndarray, np.ndarray]
             (modified_reconstructed_signal, packet_loss_error)
         """
-        loss_rate = self.config.loss_rate
-        L = self.config.burst_length_samples
-        mode = self.config.interpolation_mode.lower().strip()
-        
-        if loss_rate <= 0.0:
+        if self.config.loss_rate <= 0.0:
             return signal.copy(), np.zeros_like(signal)
-            
-        n_samples = signal.shape[-1]
-        
-        # 1. Gilbert-Elliott 2-state Markov Chain loss mask generation
-        # State 0: Good (sample received), State 1: Bad (sample lost)
-        # Transition probabilities:
-        # q: Bad -> Good (q = 1 / L, where L is average burst length)
-        # p: Good -> Bad (p = loss_rate * q / (1 - loss_rate))
-        q = 1.0 / L
-        p = (loss_rate * q) / (1.0 - loss_rate) if loss_rate < 1.0 else 1.0
-        
-        mask = np.ones(n_samples, dtype=bool)
-        state = 0  # Start in Good state
-        
-        for idx in range(n_samples):
-            if state == 0:
-                if self.rng.random() < p:
-                    state = 1
-            else:
-                if self.rng.random() < q:
-                    state = 0
-                    
-            if state == 1:
-                mask[idx] = False  # sample is dropped
-                
-        # 2. Reconstruct signal using selected interpolation mode
-        modified = signal.copy()
-        
+
+        # All channels travel in the same packets and are lost together
+        received = self._draw_reception(signal.shape[-1])
+        mode = self.config.interpolation_mode.lower().strip()
         if signal.ndim == 2:
-            n_ch = signal.shape[0]
-            for c in range(n_ch):
-                modified[c] = self._reconstruct_1d(signal[c], mask, mode)
+            modified = np.array([self._reconstruct_1d(channel, received, mode) for channel in signal])
         else:
-            modified = self._reconstruct_1d(signal, mask, mode)
-            
-        error = modified - signal
-        return modified, error
+            modified = self._reconstruct_1d(signal, received, mode)
+        return modified, modified - signal
+
+    def _draw_reception(self, n_samples: int) -> np.ndarray:
+        """
+        Draw which samples are received (True) or lost (False).
+
+        In the Gilbert-Elliott chain, bad periods end with probability q = 1 / L per sample
+        for a mean burst length L, and good periods end with probability
+        p = r * q / (1 - r), which gives the loss rate r. The period lengths therefore are
+        geometrically distributed.
+        """
+        loss_rate = self.config.loss_rate
+        if loss_rate >= 1.0:
+            return np.zeros(n_samples, dtype=bool)
+
+        q = 1.0 / self.config.burst_length_samples
+        p = loss_rate * q / (1.0 - loss_rate)
+        if p > 1.0:
+            # At least one sample arrives between two bursts, so such a high loss rate
+            # is only possible with longer bursts than requested
+            p, q = 1.0, (1.0 - loss_rate) / loss_rate
+
+        received = np.ones(n_samples, dtype=bool)
+        is_lost = self.rng.random() < loss_rate
+        position = 0
+        while position < n_samples:
+            length = int(self.rng.geometric(q if is_lost else p))
+            if is_lost:
+                received[position:position + length] = False
+            position += length
+            is_lost = not is_lost
+        return received
 
     def _reconstruct_1d(self, x: np.ndarray, mask: np.ndarray, mode: str) -> np.ndarray:
-        """Apply interpolation reconstruction to a 1D channel."""
-        n_samples = len(x)
-        y = x.copy()
-        
-        # Handle complete data loss fallback
-        if not np.any(mask):
-            return np.zeros(n_samples)
-            
-        if mode == 'zero':
-            y[~mask] = 0.0
-            
+        """Fill the lost samples of one channel; `mask` is True for received samples."""
+        y = np.array(x, dtype=np.float64)
+        lost = np.flatnonzero(~mask)
+        valid = np.flatnonzero(mask)
+
+        if mode == 'zero' or len(valid) == 0:
+            y[lost] = 0.0
+
         elif mode == 'hold':
-            # Last-value hold
-            last_val = 0.0
-            for idx in range(n_samples):
-                if mask[idx]:
-                    last_val = y[idx]
-                else:
-                    y[idx] = last_val
-                    
-        elif mode == 'linear':
-            # Linear interpolation across lost gaps
-            x_indices = np.arange(n_samples)
-            valid_x = x_indices[mask]
-            valid_y = x[mask]
-            
-            if len(valid_x) > 1:
-                f = interp1d(valid_x, valid_y, kind='linear', fill_value="extrapolate")
-                y[~mask] = f(x_indices[~mask])
-            else:
-                y[~mask] = valid_y[0]
-                
-        elif mode == 'cubic' or mode == 'spline':
-            # Cubic spline interpolation
-            x_indices = np.arange(n_samples)
-            valid_x = x_indices[mask]
-            valid_y = x[mask]
-            
-            if len(valid_x) > 3:
-                f = interp1d(valid_x, valid_y, kind='cubic', fill_value="extrapolate")
-                y[~mask] = f(x_indices[~mask])
-            elif len(valid_x) > 1:
-                # Fall back to linear if not enough points for cubic
-                f = interp1d(valid_x, valid_y, kind='linear', fill_value="extrapolate")
-                y[~mask] = f(x_indices[~mask])
-            else:
-                y[~mask] = valid_y[0]
-                
+            # Last value received; zero before the first one arrives
+            previous = np.searchsorted(valid, lost) - 1
+            y[lost] = np.where(previous >= 0, x[valid[np.maximum(previous, 0)]], 0.0)
+
+        elif mode in ('cubic', 'spline') and len(valid) > 3:
+            # A spline must not be extrapolated: gaps at the record edges hold the nearest value
+            inside = np.clip(lost, valid[0], valid[-1])
+            y[lost] = CubicSpline(valid, x[valid])(inside)
+
+        else:
+            # Linear interpolation, also for cubic mode if too few samples are left
+            y[lost] = np.interp(lost, valid, x[valid])
+
         return y

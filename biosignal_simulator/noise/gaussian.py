@@ -39,13 +39,12 @@ Mathematical Formulations:
        Where $w(t)$ is a zero-mean unit-variance white noise process.
 """
 
-from typing import Optional, Union, List, Tuple
+from typing import Optional
 import numpy as np
 from scipy.stats import t as student_t
 from scipy.stats import cauchy
 from biosignal_simulator.noise.base import BaseNoiseModel
 from biosignal_simulator.core.config import GaussianNoiseConfig
-from biosignal_simulator.utils.validation import validate_config
 
 class GaussianNoise(BaseNoiseModel):
     """
@@ -92,23 +91,17 @@ class GaussianNoise(BaseNoiseModel):
         **kwargs :
             Alternative parameters passed to GaussianNoiseConfig if config is None.
         """
-        if config is None:
-            try:
-                config = GaussianNoiseConfig(**kwargs)
-            except TypeError as e:
-                valid_keys = {'std', 'mean', 'seed'}
-                invalid_keys = set(kwargs.keys()) - valid_keys
-                if invalid_keys:
-                    raise TypeError(
-                        f"GaussianNoise got unexpected keyword argument(s): {invalid_keys}. "
-                        f"Accepted config arguments are: {valid_keys}. "
-                        "Note: SNR scaling is set at the SignalMixer level via 'target_snr_db', "
-                        "not at the noise model level."
-                    ) from e
-                raise e
-        else:
-            validate_config(config)
-            
+        valid_keys = {'std', 'mean', 'seed'}
+        invalid_keys = set(kwargs) - valid_keys
+        if invalid_keys:
+            raise TypeError(
+                f"GaussianNoise got unexpected keyword argument(s): {invalid_keys}. "
+                f"Accepted config arguments are: {valid_keys}. "
+                "Note: SNR scaling is set at the SignalMixer level via 'target_snr_db', "
+                "not at the noise model level."
+            )
+        config = self._resolve_config(config, GaussianNoiseConfig, kwargs)
+
         super().__init__(seed=config.seed)
         self.config = config
         self.distribution = distribution.lower().strip()
@@ -216,7 +209,7 @@ class GaussianNoise(BaseNoiseModel):
             2-D noise array of shape (n_channels, n_samples).
         """
         if n_channels <= 0 or n_samples <= 0:
-            return np.empty((n_channels, 0), dtype=np.float64)
+            return np.empty((max(n_channels, 0), 0), dtype=np.float64)
             
         # Generate independent noise for each channel
         noise_matrix = np.zeros((n_channels, n_samples))
@@ -230,9 +223,6 @@ class GaussianNoise(BaseNoiseModel):
                 envelope = self._compute_envelope(n_samples, fs)
                 noise_matrix[c] = noise_matrix[c] * envelope
                 
-        # Scale to mean/std
-        noise_matrix = self.config.mean + (self.config.std * noise_matrix)
-        
         # Apply spatial correlation matrix if configured
         if self.cholesky_matrix is not None:
             if n_channels != self.cholesky_matrix.shape[0]:
@@ -243,8 +233,9 @@ class GaussianNoise(BaseNoiseModel):
             # Mix channels using Cholesky factor: X = L * W
             # W is shape (n_channels, n_samples)
             noise_matrix = np.dot(self.cholesky_matrix, noise_matrix)
-            
-        return noise_matrix
+
+        # Scale and shift last: every channel has the configured mean, whatever the mixing
+        return self.config.mean + self.config.std * noise_matrix
 
     def _draw_samples(self, n_samples: int) -> np.ndarray:
         """Draw raw unit-variance zero-mean samples based on configured distribution."""

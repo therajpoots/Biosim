@@ -40,13 +40,12 @@ Mathematical Formulation:
        $$M_{\\text{cable}}(t) = w_{\\text{bp}}(t) \\cdot \\sum_{k} e^{-\\frac{(t - T_k)^2}{2\\sigma^2}}$$
 """
 
-from typing import Optional, Union, List, Tuple
+from typing import Optional, Union, List
 import numpy as np
 from scipy import signal as sp_signal
 from biosignal_simulator.noise.base import BaseNoiseModel
 from biosignal_simulator.core.config import MotionArtifactConfig
-from biosignal_simulator.core.math_utils import normalize_to_rms
-from biosignal_simulator.utils.validation import validate_config
+from biosignal_simulator.core.math_utils import filter_white_noise, normalize_to_rms
 
 class MotionArtifact(BaseNoiseModel):
     """
@@ -75,11 +74,7 @@ class MotionArtifact(BaseNoiseModel):
         **kwargs :
             Alternative parameters passed to MotionArtifactConfig if config is None.
         """
-        if config is None:
-            config = MotionArtifactConfig(**kwargs)
-        else:
-            validate_config(config)
-            
+        config = self._resolve_config(config, MotionArtifactConfig, kwargs)
         super().__init__(seed=config.seed)
         self.config = config
         self.direction_vector = np.array(motion_direction_vector) if motion_direction_vector is not None else None
@@ -112,19 +107,12 @@ class MotionArtifact(BaseNoiseModel):
         # --- 1. Low-Frequency Displacement ---
         if self.config.enable_lf:
             raw_noise = self.rng.normal(0.0, 1.0, size=n_samples)
-            low = max(0.01, self.config.lf_fmin_hz)
-            high = min(self.config.lf_fmax_hz, nyq - 0.1)
-            
-            if low < high:
-                b, a = sp_signal.butter(2, [low / nyq, high / nyq], btype='bandpass')
-                lf_signal = sp_signal.filtfilt(b, a, raw_noise)
-            else:
-                lf_signal = raw_noise
-                
+            lf_signal = self._bandpass_noise(raw_noise, fs, max(0.01, self.config.lf_fmin_hz), self.config.lf_fmax_hz)
+
             # Compute low-frequency activity envelope (representing motion intensity bouts)
             raw_noise_env = self.rng.normal(0.0, 1.0, size=n_samples)
-            b_env, a_env = sp_signal.butter(2, min(0.1, nyq - 0.01) / nyq, btype='lowpass')
-            env = np.abs(sp_signal.filtfilt(b_env, a_env, raw_noise_env))
+            sos_env = sp_signal.butter(2, min(0.1 / nyq, 0.9), btype='lowpass', output='sos')
+            env = np.abs(filter_white_noise(sos_env, raw_noise_env))
             env_max = np.max(env)
             env = env / env_max if env_max > 1e-12 else env
             
@@ -159,7 +147,6 @@ class MotionArtifact(BaseNoiseModel):
 
         # --- 3. Cable Artifact (Triboelectric Burst Noise) ---
         if self.config.enable_cable:
-            cable = np.zeros(n_samples)
             # Cable bursts occur at a slower Poisson rate (e.g. 0.2 Hz)
             lam = 0.2
             num_events = self.rng.poisson(lam=lam * dur)
@@ -169,15 +156,7 @@ class MotionArtifact(BaseNoiseModel):
                 
                 # Filter white noise to triboelectric bands (50-200 Hz)
                 raw_hfn = self.rng.normal(0.0, 1.0, size=n_samples)
-                low_cb = 50.0
-                high_cb = min(200.0, nyq - 1.0)
-                
-                if low_cb < high_cb:
-                    b_cb, a_cb = sp_signal.butter(4, [low_cb / nyq, high_cb / nyq], btype='bandpass')
-                    filtered_hfn = sp_signal.filtfilt(b_cb, a_cb, raw_hfn)
-                else:
-                    filtered_hfn = raw_hfn
-                    
+                filtered_hfn = self._bandpass_noise(raw_hfn, fs, 50.0, 200.0, order=4)
                 filtered_hfn = normalize_to_rms(filtered_hfn, 1.0)
                 
                 # Localized Gaussian windows around event times
@@ -192,6 +171,16 @@ class MotionArtifact(BaseNoiseModel):
                 combined_noise += normalize_to_rms(cable_noise, self.config.cable_amplitude)
 
         return combined_noise
+
+    @staticmethod
+    def _bandpass_noise(white: np.ndarray, fs: float, low_hz: float, high_hz: float, order: int = 2) -> np.ndarray:
+        """Band-limit white noise; it stays white if the band lies above the Nyquist frequency."""
+        nyq = 0.5 * fs
+        high_hz = min(high_hz, 0.95 * nyq)
+        if low_hz >= high_hz:
+            return white
+        sos = sp_signal.butter(order, [low_hz / nyq, high_hz / nyq], btype='bandpass', output='sos')
+        return filter_white_noise(sos, white)
 
     def generate_multichannel(self, n_channels: int, n_samples: int, fs: float) -> np.ndarray:
         """
@@ -237,8 +226,7 @@ class MotionArtifact(BaseNoiseModel):
             if self.config.enable_lf:
                 # Add tiny uncorrelated local displacement
                 raw_local = self.rng.normal(0.0, 1.0, size=n_samples)
-                b, a = sp_signal.butter(2, [0.5 / (0.5 * fs), 5.0 / (0.5 * fs)], btype='bandpass')
-                local_noise = sp_signal.filtfilt(b, a, raw_local)
+                local_noise = self._bandpass_noise(raw_local, fs, 0.5, 5.0)
                 local_noise = normalize_to_rms(local_noise, 0.05 * self.config.lf_amplitude)
                 
             noise_matrix[c] = shared_motion * direction[c] + local_noise

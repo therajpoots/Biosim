@@ -22,9 +22,9 @@ Mathematical Formulations:
        $$P_{\\text{signal,local}}(t) = \\frac{1}{W} \\sum_{\\tau = t - W/2}^{t + W/2} x^2(\\tau)$$
 """
 
-from typing import List, Tuple, Union, Optional, Dict
+from typing import List, Tuple
 import numpy as np
-from biosignal_simulator.core.base import BaseNoiseModel
+from biosignal_simulator.core.base import BaseNoiseModel, snr_gain
 from biosignal_simulator.composer.scheduler import BaseSchedule
 
 class SNRController:
@@ -63,53 +63,33 @@ class SNRController:
     def apply(self, clean_signal: np.ndarray, fs: float) -> np.ndarray:
         """
         Generate noise scaled to achieve the target SNR relative to the clean signal.
-        
+
         Parameters
         ----------
         clean_signal : np.ndarray
             Reference physiological signal (1-D or 2-D).
         fs : float
             Sampling frequency in Hz.
-            
+
         Returns
         -------
         np.ndarray
             Scaled noise matching the shape of `clean_signal`.
         """
-        if len(clean_signal) == 0:
-            return np.empty(0, dtype=np.float64)
-            
-        if clean_signal.ndim == 2:
-            n_ch, n_samples = clean_signal.shape
-            noise = np.zeros_like(clean_signal)
-            
-            if self.channel_wise:
-                # Scale each channel independently
-                for c in range(n_ch):
-                    noise[c] = self.noise_model.generate_scaled(clean_signal[c], self.target_snr_db, fs)
-            else:
-                # Scale globally based on aggregate multi-channel average power
-                raw_noise = np.zeros_like(clean_signal)
-                for c in range(n_ch):
-                    raw_noise[c] = self.noise_model.generate(n_samples, fs)
-                    
-                p_signal = np.mean(np.square(clean_signal))
-                p_noise_raw = np.mean(np.square(raw_noise))
-                
-                if p_signal <= 1e-15:
-                    p_signal = 1e-15
-                if p_noise_raw <= 1e-15:
-                    return raw_noise
-                    
-                # B-10 FIX: clamp noise target to prevent underflow at extreme SNR values
-                _MIN_NOISE_POWER = 1e-30
-                p_noise_target = max(p_signal / (10.0 ** (self.target_snr_db / 10.0)), _MIN_NOISE_POWER)
-                scale = np.sqrt(p_noise_target / p_noise_raw)
-                noise = raw_noise * scale
-                
-            return noise
-        else:
+        if clean_signal.size == 0:
+            return np.empty(clean_signal.shape, dtype=np.float64)
+
+        if clean_signal.ndim == 1 or not self.channel_wise:
+            # One scale factor for the whole array
             return self.noise_model.generate_scaled(clean_signal, self.target_snr_db, fs)
+
+        # One scale factor per channel; the noise model still generates all channels
+        # together, so shared sources and spatial correlation are kept
+        noise = self.noise_model._generate_like(clean_signal, fs)
+        return np.array([
+            channel_noise * snr_gain(channel_noise, channel, self.target_snr_db)
+            for channel_noise, channel in zip(noise, clean_signal)
+        ])
 
 
 class CompositeSNRController:
@@ -145,25 +125,87 @@ class CompositeSNRController:
     def apply(self, clean_signal: np.ndarray, fs: float) -> np.ndarray:
         """
         Generate and scale all noise components independently, then return their sum.
-        
+
         Parameters
         ----------
         clean_signal : np.ndarray
             Reference physiological signal (1-D or 2-D).
         fs : float
             Sampling frequency in Hz.
-            
+
         Returns
         -------
         np.ndarray
             Summed scaled noise matching the shape of `clean_signal`.
         """
-        total_noise = np.zeros_like(clean_signal)
+        total_noise = np.zeros(clean_signal.shape, dtype=np.float64)
         for model, snr_db in self.noise_models_with_snr:
             # Instantiate an SNR controller for this individual component
             controller = SNRController(model, snr_db, channel_wise=self.channel_wise)
             total_noise += controller.apply(clean_signal, fs)
         return total_noise
+
+
+def _local_power(signal: np.ndarray, window: int) -> np.ndarray:
+    """Running power along the last axis in a sliding window of the given number of samples."""
+    squared_signal = np.square(signal)
+    window = min(window, signal.shape[-1])
+    if window <= 1:
+        # Instantaneous power (per sample)
+        return squared_signal
+
+    # Uniform moving average, keeping the array length
+    kernel = np.ones(window) / window
+    if signal.ndim == 1:
+        return np.convolve(squared_signal, kernel, mode='same')
+    return np.array([np.convolve(channel, kernel, mode='same') for channel in squared_signal])
+
+
+def dynamic_snr_gain(
+    noise: np.ndarray,
+    clean_signal: np.ndarray,
+    fs: float,
+    snr_schedule: BaseSchedule,
+    window_duration_s: float = 0.5,
+    channel_wise: bool = True
+) -> np.ndarray:
+    """
+    Compute the gain over time that brings noise to an SNR schedule.
+
+    Parameters
+    ----------
+    noise : np.ndarray
+        Zero-mean noise, shape (n_samples,) or (n_channels, n_samples).
+    clean_signal : np.ndarray
+        Reference physiological signal of the same shape.
+    fs : float
+        Sampling frequency in Hz.
+    snr_schedule : BaseSchedule
+        Target SNR (in dB) over time.
+    window_duration_s : float
+        Length of the sliding window in which the local power is measured. Limited to the
+        record length; 0 uses the instantaneous power.
+    channel_wise : bool
+        If False, all channels share one gain based on their average local power.
+
+    Returns
+    -------
+    np.ndarray
+        Non-negative gain with the shape of `clean_signal`.
+    """
+    window = int(np.round(window_duration_s * fs))
+    signal_power = _local_power(clean_signal, window)
+    noise_power = _local_power(noise, window)
+    if clean_signal.ndim == 2 and not channel_wise:
+        signal_power = np.mean(signal_power, axis=0, keepdims=True)
+        noise_power = np.mean(noise_power, axis=0, keepdims=True)
+
+    # Bounding to avoid division by zero
+    signal_power = np.clip(signal_power, 1e-15, None)
+    noise_power = np.clip(noise_power, 1e-15, None)
+    snr_envelope = snr_schedule.get_envelope(np.arange(clean_signal.shape[-1]) / fs)
+    gain = np.sqrt(signal_power * 10.0 ** (-snr_envelope / 10.0) / noise_power)
+    return np.broadcast_to(gain, clean_signal.shape)
 
 
 class DynamicSNRController:
@@ -218,88 +260,12 @@ class DynamicSNRController:
         np.ndarray
             Dynamically scaled noise matching the shape of `clean_signal`.
         """
-        if len(clean_signal) == 0:
-            return np.empty(0, dtype=np.float64)
-            
-        if clean_signal.ndim == 2:
-            n_ch, n_samples = clean_signal.shape
-            noise = np.zeros_like(clean_signal)
-            
-            if self.channel_wise:
-                for c in range(n_ch):
-                    noise[c] = self._apply_1d(clean_signal[c], fs)
-            else:
-                # Scale globally based on average multi-channel local power
-                raw_noise = np.zeros_like(clean_signal)
-                for c in range(n_ch):
-                    raw_noise[c] = self.noise_model.generate(n_samples, fs)
-                    
-                t = np.arange(n_samples) / fs
-                snr_envelope = self.snr_schedule.get_envelope(t)
-                
-                # Average local signal power across channels
-                avg_local_p_signal = np.zeros(n_samples)
-                for c in range(n_ch):
-                    avg_local_p_signal += self._estimate_local_power(clean_signal[c], fs)
-                avg_local_p_signal /= n_ch
-                
-                # Local power of raw noise
-                local_p_noise_raw = np.zeros(n_samples)
-                for c in range(n_ch):
-                    local_p_noise_raw += self._estimate_local_power(raw_noise[c], fs)
-                local_p_noise_raw /= n_ch
-                
-                # Bounding
-                avg_local_p_signal = np.clip(avg_local_p_signal, 1e-15, None)
-                local_p_noise_raw = np.clip(local_p_noise_raw, 1e-15, None)
-                
-                # Target local noise power
-                p_noise_target = avg_local_p_signal * (10.0 ** (-snr_envelope / 10.0))
-                scale_envelope = np.sqrt(p_noise_target / local_p_noise_raw)
-                
-                noise = raw_noise * scale_envelope
-            return noise
-        else:
-            return self._apply_1d(clean_signal, fs)
+        if clean_signal.size == 0:
+            return np.empty(clean_signal.shape, dtype=np.float64)
 
-    def _apply_1d(self, x: np.ndarray, fs: float) -> np.ndarray:
-        """Apply dynamic SNR scaling to a 1D channel."""
-        n_samples = len(x)
-        t = np.arange(n_samples) / fs
-        
-        # 1. Generate raw noise and estimate its local power
-        raw_noise = self.noise_model.generate(n_samples, fs)
-        raw_noise = raw_noise - np.mean(raw_noise)
-        
-        # Estimate power profiles
-        p_sig_local = self._estimate_local_power(x, fs)
-        p_noise_local = self._estimate_local_power(raw_noise, fs)
-        
-        # Get target SNR envelope
-        snr_envelope = self.snr_schedule.get_envelope(t)
-        
-        # Bounding to avoid division by zero
-        p_sig_local = np.clip(p_sig_local, 1e-15, None)
-        p_noise_local = np.clip(p_noise_local, 1e-15, None)
-        
-        # 2. Compute dynamic scaling envelope
-        p_noise_target = p_sig_local * (10.0 ** (-snr_envelope / 10.0))
-        scale_envelope = np.sqrt(p_noise_target / p_noise_local)
-        
-        return raw_noise * scale_envelope
-
-    def _estimate_local_power(self, signal_1d: np.ndarray, fs: float) -> np.ndarray:
-        """Estimate the running power of a 1D signal using a sliding average window."""
-        n_samples = len(signal_1d)
-        squared_signal = np.square(signal_1d)
-        
-        win_size = int(np.round(self.window_duration_s * fs))
-        if win_size <= 1:
-            # Return instantaneous power (per sample)
-            return squared_signal
-            
-        # Design uniform sliding window moving average kernel
-        kernel = np.ones(win_size) / win_size
-        # Convolve, keeping same array length
-        local_power = np.convolve(squared_signal, kernel, mode='same')
-        return local_power
+        noise = self.noise_model._generate_like(clean_signal, fs)
+        noise = noise - np.mean(noise, axis=-1, keepdims=True)
+        gain = dynamic_snr_gain(
+            noise, clean_signal, fs, self.snr_schedule, self.window_duration_s, self.channel_wise
+        )
+        return noise * gain

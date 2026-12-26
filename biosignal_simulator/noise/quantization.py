@@ -10,15 +10,16 @@ Physical and Metrological Context:
        The step size (Least Significant Bit, LSB) $\\Delta$ is:
        $$\\Delta = \\frac{V_{\\text{range}}}{2^{B}}$$
        where $V_{\\text{range}}$ is the input voltage range and $B$ is the ADC bit depth (resolution).
-       The quantization error is bounded by $[-\\Delta/2, \\Delta/2]$.
+       The quantization error is bounded by $[-\\Delta/2, \\Delta/2]$. With `saturate=True` the
+       input is first clipped to the converter range $[-V_{\\text{range}}/2, V_{\\text{range}}/2)$.
 
     2. Dithering:
        In low-resolution systems (e.g. 8-bit or 10-bit ADCs), quantization error is highly
        correlated with the signal, introducing harmonics and distortion. Dithering breaks up
        this correlation by adding a small amount of random noise before quantization:
-       - Rectangular Probability Density Function (RPDF): Uniform noise of $\\pm 0.5 \\Delta$.
-       - Triangular Probability Density Function (TPDF): Sum of two independent RPDF processes,
-         covering $\\pm 1.0 \\Delta$. TPDF completely eliminates noise-modulation and harmonic distortion.
+       - Triangular Probability Density Function (TPDF): Sum of two independent uniform
+         processes of $\\pm 0.5 \\Delta$, covering $\\pm 1.0 \\Delta$. TPDF completely eliminates
+         noise-modulation and harmonic distortion.
 
     3. Non-Uniform Companding (A-law & $\\mu$-law):
        Logarithmic compression used to optimize dynamic range for low-amplitude signals:
@@ -36,26 +37,25 @@ Physical and Metrological Context:
        signals reside) to high-frequency bands (near Nyquist).
 """
 
-from typing import Optional, Union, List, Tuple
+from typing import Optional, Tuple
 import numpy as np
-from scipy import signal as sp_signal
 from biosignal_simulator.noise.base import BaseNoiseModel
 from biosignal_simulator.core.config import QuantizationNoiseConfig
-from biosignal_simulator.utils.validation import validate_config
 
 class QuantizationNoise(BaseNoiseModel):
     """
     ADC Quantization, Companding, and Dither Simulator.
     
-    Models uniform quantization, non-uniform logarithmic companding (A-law/mu-law),
-    multiple dither profiles (RPDF/TPDF/Gaussian), and high-order noise-shaping filters.
+    Models uniform quantization with optional saturation, non-uniform logarithmic
+    companding (A-law/mu-law), triangular (TPDF) dither, and noise-shaping filters of
+    first and second order.
     """
     
     def __init__(
         self,
         config: Optional[QuantizationNoiseConfig] = None,
         companding: Optional[str] = None,
-        companding_factor: float = 255.0,
+        companding_factor: Optional[float] = None,
         noise_shaping_order: int = 0,
         **kwargs
     ):
@@ -65,25 +65,24 @@ class QuantizationNoise(BaseNoiseModel):
         Parameters
         ----------
         config : Optional[QuantizationNoiseConfig]
-            Base configuration containing bit depth, voltage range, dither enablement, and seed.
+            Base configuration containing bit depth, voltage range, dither, saturation, and seed.
         companding : Optional[str]
             Logarithmic compression scheme: None, 'mu_law', or 'a_law'. Default is None.
-        companding_factor : float
-            Compression scale factor (commonly mu=255 or A=87.6). Default is 255.0.
+        companding_factor : Optional[float]
+            Compression scale factor. Default is the standard value of the scheme: 255 for
+            'mu_law' and 87.6 for 'a_law'.
         noise_shaping_order : int
             Noise shaping feedback filter order: 0 (disabled), 1 (1st order), or 2 (2nd order).
             Default is 0.
         **kwargs :
             Alternative parameters passed to QuantizationNoiseConfig if config is None.
         """
-        if config is None:
-            config = QuantizationNoiseConfig(**kwargs)
-        else:
-            validate_config(config)
-            
+        config = self._resolve_config(config, QuantizationNoiseConfig, kwargs)
         super().__init__(seed=config.seed)
         self.config = config
         self.companding = companding.lower().strip() if companding else None
+        if companding_factor is None:
+            companding_factor = 87.6 if self.companding == "a_law" else 255.0
         self.companding_factor = companding_factor
         self.noise_shaping_order = noise_shaping_order
         
@@ -103,10 +102,11 @@ class QuantizationNoise(BaseNoiseModel):
 
     def generate(self, n_samples: int, fs: float) -> np.ndarray:
         """
-        Synthesize a standard uniform quantization error sequence.
-        
-        Note: To apply quantization directly to a physiological waveform,
-        call `apply()`.
+        Synthesize the additive error of an ideal quantizer.
+
+        Without dither it is uniform within half a step. Triangular dither adds its own
+        noise, which makes the total error three times as powerful but independent of the
+        signal. To quantize an actual waveform, call `apply()`.
         
         Parameters
         ----------
@@ -124,15 +124,10 @@ class QuantizationNoise(BaseNoiseModel):
             return np.empty(0, dtype=np.float64)
             
         delta = self.config.v_range / (2.0 ** self.config.n_bits)
-        
-        if self.config.dither:
-            # Triangular dither (TPDF)
-            u1 = self.rng.uniform(-0.5 * delta, 0.5 * delta, size=n_samples)
-            u2 = self.rng.uniform(-0.5 * delta, 0.5 * delta, size=n_samples)
-            return u1 + u2
-            
-        # Uniform rounding error in [-0.5 LSB, 0.5 LSB]
-        return self.rng.uniform(-0.5 * delta, 0.5 * delta, size=n_samples)
+
+        # Uniform rounding error in [-0.5 LSB, 0.5 LSB], plus two of the kind for triangular dither
+        n_uniform = 3 if self.config.dither else 1
+        return np.sum(self.rng.uniform(-0.5 * delta, 0.5 * delta, size=(n_uniform, n_samples)), axis=0)
 
     def apply(self, signal: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """
@@ -166,12 +161,18 @@ class QuantizationNoise(BaseNoiseModel):
             
         delta = self.config.v_range / (2.0 ** self.config.n_bits)
         
+        # Converter input range; codes run from -2^(B-1) to 2^(B-1) - 1
+        lowest, highest = -np.inf, np.inf
+        if self.config.saturate:
+            lowest = -0.5 * self.config.v_range
+            highest = 0.5 * self.config.v_range - delta
+
         # --- Step 1. Non-linear Companding (Compression) ---
-        x_scaled = x.copy()
-        sig_max = np.max(np.abs(x))
-        if sig_max > 1e-12:
+        x_scaled = np.clip(np.asarray(x, dtype=np.float64), lowest, highest)
+        sig_max = np.max(np.abs(x_scaled))
+        if sig_max > 0.0:
             # Normalize to [-1, 1] for companding formulas
-            x_scaled = x / sig_max
+            x_scaled = x_scaled / sig_max
             
         if self.companding == "mu_law":
             mu = self.companding_factor
@@ -185,7 +186,7 @@ class QuantizationNoise(BaseNoiseModel):
             x_scaled[mask_low] = np.sign(x_scaled[mask_low]) * (a_val * np.abs(x_scaled[mask_low])) / denom
             x_scaled[~mask_low] = np.sign(x_scaled[~mask_low]) * (1.0 + np.log(a_val * np.abs(x_scaled[~mask_low]))) / denom
             
-        if sig_max > 1e-12:
+        if sig_max > 0.0:
             # Rescale back to original physical amplitude limits
             x_scaled = x_scaled * sig_max
 
@@ -229,9 +230,10 @@ class QuantizationNoise(BaseNoiseModel):
         else:
             # Standard rounding quantization
             quantized = np.round((x_scaled + dither_val) / delta) * delta
+        quantized = np.clip(quantized, lowest, highest)  # Dither can exceed the range by one step
 
         # --- Step 4. Non-linear Companding (Expansion/Decompression) ---
-        if sig_max > 1e-12:
+        if sig_max > 0.0:
             quantized = quantized / sig_max
             
         if self.companding == "mu_law":
@@ -246,7 +248,7 @@ class QuantizationNoise(BaseNoiseModel):
             quantized[mask_low] = np.sign(quantized[mask_low]) * (np.abs(quantized[mask_low]) * denom) / a_val
             quantized[~mask_low] = np.sign(quantized[~mask_low]) * np.exp(np.abs(quantized[~mask_low]) * denom - 1.0) / a_val
             
-        if sig_max > 1e-12:
+        if sig_max > 0.0:
             quantized = quantized * sig_max
             
         # Error is the difference between quantized output and original continuous input

@@ -34,12 +34,11 @@ Mathematical Formulation:
        where $V_0$ is the initial polarization offset and $\\tau_s$ is the chemical settling time constant.
 """
 
-from typing import Optional, Union, List, Tuple
+from typing import Optional
 import numpy as np
 from scipy import signal as sp_signal
 from biosignal_simulator.noise.base import BaseNoiseModel
 from biosignal_simulator.core.config import ElectrodeNoiseConfig
-from biosignal_simulator.utils.validation import validate_config
 
 class ElectrodeNoise(BaseNoiseModel):
     """
@@ -71,11 +70,7 @@ class ElectrodeNoise(BaseNoiseModel):
         **kwargs :
             Alternative parameters passed to ElectrodeNoiseConfig if config is None.
         """
-        if config is None:
-            config = ElectrodeNoiseConfig(**kwargs)
-        else:
-            validate_config(config)
-            
+        config = self._resolve_config(config, ElectrodeNoiseConfig, kwargs)
         super().__init__(seed=config.seed)
         self.config = config
         self.initial_polarization_mv = initial_polarization_mv
@@ -123,7 +118,7 @@ class ElectrodeNoise(BaseNoiseModel):
                 noise += popcorn
 
         # --- 2. Skin-Electrode Parallel RC Thermal Noise ---
-        if self.config.enable_impedance_noise:
+        if self.config.enable_impedance_noise and self.config.impedance_ohms > 0.0:
             # Boltzmann constant
             kb = 1.380649e-23
             T = self.config.temperature_k
@@ -150,13 +145,13 @@ class ElectrodeNoise(BaseNoiseModel):
             # Filter thermal noise using a 1st order Butterworth lowpass filter matching RC cutoff
             nyq = 0.5 * fs
             if f_cutoff < nyq:
-                b_rc, a_rc = sp_signal.butter(1, f_cutoff / nyq, btype='low')
-                filtered_thermal = sp_signal.lfilter(b_rc, a_rc, white_thermal)
+                sos_rc = sp_signal.butter(1, f_cutoff / nyq, btype='low', output='sos')
+                filtered_thermal = sp_signal.sosfilt(sos_rc, white_thermal)
                 
                 # Re-scale to preserve total Johnson noise power
                 p_white = np.mean(np.square(white_thermal))
                 p_filtered = np.mean(np.square(filtered_thermal))
-                if p_filtered > 1e-15:
+                if p_filtered > 0.0:
                     filtered_thermal = filtered_thermal * np.sqrt(p_white / p_filtered)
                 noise += filtered_thermal
             else:
@@ -188,7 +183,7 @@ class ElectrodeNoise(BaseNoiseModel):
             2-D noise array of shape (n_channels, n_samples).
         """
         if n_channels <= 0 or n_samples <= 0:
-            return np.empty((n_channels, 0), dtype=np.float64)
+            return np.empty((max(n_channels, 0), 0), dtype=np.float64)
             
         noise_matrix = np.zeros((n_channels, n_samples))
         for c in range(n_channels):

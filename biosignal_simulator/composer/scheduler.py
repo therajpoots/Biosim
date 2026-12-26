@@ -15,14 +15,17 @@ Supported Schedules:
     4. `SigmoidSchedule`: Smooth transitions between two levels using a logistic curve.
        $$S(t) = L_{\\text{start}} + \\frac{L_{\\text{end}} - L_{\\text{start}}}{1 + \\exp\\left(-k (t - t_0)\\right)}$$
     5. `StochasticSchedule`: A parameter envelope driven by random walk (Brownian drift).
-       $$S(t) = \\left| L_0 + \\int_{0}^{t} w(\\tau) d\\tau \\right|$$
+       $$S(t) = L_0 + \\int_{0}^{t} w(\\tau) d\\tau$$
+       It is reflected at zero, $\\left| S(t) \\right|$, unless negative levels are allowed.
     6. `CompositeSchedule`: Combination of multiple schedules via arithmetic operations.
        $$S_{\\text{comp}}(t) = S_1(t) \\oplus S_2(t)$$
 """
 
+import numbers
 from abc import ABC, abstractmethod
-from typing import Optional, Union, List, Tuple
+from typing import Any, Dict, Optional, Union, List
 import numpy as np
+from scipy.special import expit
 from biosignal_simulator.core.base import BaseNoiseModel
 from biosignal_simulator.core.math_utils import normalize_to_rms
 
@@ -47,10 +50,25 @@ class BaseSchedule(ABC):
         pass
         
     def __add__(self, other: Union[float, 'BaseSchedule']) -> 'CompositeSchedule':
+        if not isinstance(other, (numbers.Real, BaseSchedule)):
+            return NotImplemented
         return CompositeSchedule(self, other, operator='add')
-        
+
     def __mul__(self, other: Union[float, 'BaseSchedule']) -> 'CompositeSchedule':
+        if not isinstance(other, (numbers.Real, BaseSchedule)):
+            return NotImplemented
         return CompositeSchedule(self, other, operator='multiply')
+
+    # Both operations are commutative, so `2.0 * schedule` equals `schedule * 2.0`
+    __radd__ = __add__
+    __rmul__ = __mul__
+
+    def __repr__(self) -> str:
+        settings = ", ".join(
+            f"{name}={value.tolist() if isinstance(value, np.ndarray) else value!r}"
+            for name, value in vars(self).items() if not name.startswith('_')
+        )
+        return f"{self.__class__.__name__}({settings})"
 
 
 class StepSchedule(BaseSchedule):
@@ -67,9 +85,12 @@ class StepSchedule(BaseSchedule):
         Parameters
         ----------
         breakpoints : List[float] or np.ndarray
-            Start times (in seconds) for each step segment. Must be sorted.
+            Times (in seconds) at which the level changes. Must be sorted.
         levels : List[float] or np.ndarray
-            Parameter value during each segment.
+            Parameter values. With one level per breakpoint, `levels[i]` applies from
+            `breakpoints[i]` on, and `levels[0]` also before the first one. With one level
+            more than breakpoints, `levels[0]` applies before the first breakpoint and
+            `levels[i + 1]` from `breakpoints[i]` on.
         """
         self.breakpoints = np.array(breakpoints, dtype=float)
         self.levels = np.array(levels, dtype=float)
@@ -80,6 +101,8 @@ class StepSchedule(BaseSchedule):
             raise ValueError("Breakpoints list cannot be empty.")
         if len(self.levels) < len(self.breakpoints):
             raise ValueError("Levels must have at least as many elements as breakpoints.")
+        if len(self.levels) > len(self.breakpoints) + 1:
+            raise ValueError("Levels can have at most one element more than breakpoints.")
         if np.any(np.diff(self.breakpoints) < 0):
             raise ValueError("Breakpoints must be monotonically increasing.")
 
@@ -87,22 +110,10 @@ class StepSchedule(BaseSchedule):
         if len(t) == 0:
             return np.empty(0, dtype=np.float64)
             
-        envelope = np.zeros_like(t)
-        
-        # Step through segments
-        for i in range(len(self.breakpoints)):
-            t_start = self.breakpoints[i]
-            t_end = self.breakpoints[i + 1] if i + 1 < len(self.breakpoints) else np.inf
-            level = self.levels[i]
-            
-            mask = (t >= t_start) & (t < t_end)
-            envelope[mask] = level
-            
-        # Handle time points prior to the first breakpoint
-        pre_mask = t < self.breakpoints[0]
-        envelope[pre_mask] = self.levels[0]
-        
-        return envelope
+        levels = self.levels
+        if len(levels) == len(self.breakpoints):
+            levels = np.concatenate([levels[:1], levels])  # The first level also applies before the first breakpoint
+        return levels[np.searchsorted(self.breakpoints, t, side='right')]
 
 
 class RampSchedule(BaseSchedule):
@@ -226,34 +237,50 @@ class SigmoidSchedule(BaseSchedule):
         if len(t) == 0:
             return np.empty(0, dtype=np.float64)
         # S(t) = start + (end - start) / (1 + exp(-slope * (t - midpoint)))
-        denom = 1.0 + np.exp(-self.slope * (t - self.midpoint_s))
-        return self.start_level + (self.end_level - self.start_level) / denom
+        transition = expit(self.slope * (t - self.midpoint_s))
+        return self.start_level + (self.end_level - self.start_level) * transition
 
 
 class StochasticSchedule(BaseSchedule):
     """
     Stochastic parameter schedule based on integrated Brownian walk.
-    
-    Simulates random fluctuations in noise parameters over time.
+
+    Simulates random fluctuations in noise parameters over time. One schedule object
+    always returns the same walk; create another one for a new realisation.
     """
-    
-    def __init__(self, initial_level: float, step_std: float, seed: Optional[int] = None):
+
+    def __init__(
+        self,
+        initial_level: float,
+        step_std: float,
+        seed: Optional[int] = None,
+        allow_negative: Optional[bool] = None
+    ):
         """
         Initialize the Stochastic Schedule.
-        
+
         Parameters
         ----------
         initial_level : float
             Starting parameter value.
         step_std : float
-            Standard deviation of random walk steps.
+            Standard deviation of the random walk steps from sample to sample.
         seed : Optional[int]
             Random seed for walk reproducibility.
+        allow_negative : Optional[bool]
+            If False, the walk is reflected at zero, as needed for a standard deviation. If
+            True, it can take any value, as needed for an SNR in dB. By default negative
+            values are allowed if `initial_level` is negative.
         """
+        if step_std < 0.0:
+            raise ValueError("step_std must be non-negative.")
         self.initial_level = initial_level
         self.step_std = step_std
         self.seed = seed
-        self.rng = np.random.default_rng(seed)
+        self.allow_negative = initial_level < 0.0 if allow_negative is None else allow_negative
+        if initial_level < 0.0 and not self.allow_negative:
+            raise ValueError("A negative initial_level needs allow_negative=True.")
+        self._walk_seed = np.random.SeedSequence(seed).entropy
 
     def get_envelope(self, t: np.ndarray) -> np.ndarray:
         if len(t) == 0:
@@ -262,12 +289,12 @@ class StochasticSchedule(BaseSchedule):
         n_samples = len(t)
         # B-02 FIX: do not zero steps[0] — that forced every walk to start flat.
         # Instead prepend a 0 offset so cumsum starts at initial_level.
-        steps = self.rng.normal(0.0, self.step_std, size=n_samples)
+        steps = np.random.default_rng(self._walk_seed).normal(0.0, self.step_std, size=n_samples)
         # walk[0] = 0 (no displacement yet), walk[i] = cumulative sum of steps[0..i-1]
         walk = np.concatenate([[0.0], np.cumsum(steps[:-1])])
         
-        # Add initial offset and keep strictly positive
-        return np.abs(self.initial_level + walk)
+        envelope = self.initial_level + walk
+        return envelope if self.allow_negative else np.abs(envelope)
 
 
 class CompositeSchedule(BaseSchedule):
@@ -304,14 +331,16 @@ class CompositeSchedule(BaseSchedule):
         allowed = {'add', 'multiply', 'max', 'min'}
         if self.operator not in allowed:
             raise ValueError(f"Unsupported operator '{self.operator}'. Allowed: {allowed}")
+        if not isinstance(self.schedule2, (numbers.Real, BaseSchedule)):
+            raise TypeError(f"schedule2 must be a schedule or a number, got {type(self.schedule2).__name__}.")
 
     def get_envelope(self, t: np.ndarray) -> np.ndarray:
         env1 = self.schedule1.get_envelope(t)
         
-        if isinstance(self.schedule2, (int, float)):
-            env2 = float(self.schedule2) * np.ones_like(t)
-        else:
+        if isinstance(self.schedule2, BaseSchedule):
             env2 = self.schedule2.get_envelope(t)
+        else:
+            env2 = np.full(len(t), float(self.schedule2))
             
         if self.operator == 'add':
             return env1 + env2
@@ -319,10 +348,8 @@ class CompositeSchedule(BaseSchedule):
             return env1 * env2
         elif self.operator == 'max':
             return np.maximum(env1, env2)
-        elif self.operator == 'min':
-            return np.minimum(env1, env2)
         else:
-            return env1 + env2
+            return np.minimum(env1, env2)
 
 
 class NoiseScheduler(BaseNoiseModel):
@@ -364,23 +391,52 @@ class NoiseScheduler(BaseNoiseModel):
         """
         if n_samples <= 0:
             return np.empty(0, dtype=np.float64)
-            
-        t = np.arange(n_samples) / fs
-        
-        # B-20 FIX: re-seed the noise model from a deterministic child seed before
-        # each call so repeated invocations produce identical output for a fixed seed.
+        self._restart_noise_model()
+        return self._modulate(self.noise_model.generate(n_samples, fs), fs)
+
+    def generate_multichannel(self, n_channels: int, n_samples: int, fs: float) -> np.ndarray:
+        """
+        Generate modulated noise for several channels, all following the same schedule.
+
+        The relation between the channels comes from the underlying noise model; only the
+        average power over all channels is normalised.
+
+        Parameters
+        ----------
+        n_channels : int
+            Number of channels.
+        n_samples : int
+            Number of samples per channel.
+        fs : float
+            Sampling frequency.
+        """
+        if n_channels <= 0 or n_samples <= 0:
+            return np.empty((max(n_channels, 0), 0), dtype=np.float64)
+        self._restart_noise_model()
+        return self._modulate(self.noise_model.generate_multichannel(n_channels, n_samples, fs), fs)
+
+    def _restart_noise_model(self) -> None:
+        """
+        Re-seed the noise model from a deterministic child seed.
+
+        B-20 FIX: repeated invocations produce identical output for a fixed seed.
+        """
         if self.seed is not None:
             self.noise_model.rng = np.random.default_rng(
                 np.random.SeedSequence(self.seed).spawn(1)[0]
             )
-        
-        # Generate underlying raw noise and normalize to unit standard deviation (RMS)
-        raw_noise = self.noise_model.generate(n_samples, fs)
-        raw_noise = raw_noise - np.mean(raw_noise)
-        raw_noise = normalize_to_rms(raw_noise, 1.0)
-        
-        # Get modulated envelope
-        envelope = self.schedule.get_envelope(t)
-        
-        # Modulate
-        return raw_noise * envelope
+
+    def _modulate(self, raw_noise: np.ndarray, fs: float) -> np.ndarray:
+        """Bring noise to zero mean and unit RMS, then apply the schedule as its standard deviation."""
+        centred = raw_noise - np.mean(raw_noise, axis=-1, keepdims=True)
+        envelope = self.schedule.get_envelope(np.arange(raw_noise.shape[-1]) / fs)
+        return normalize_to_rms(centred, 1.0) * envelope
+
+    def describe_parameters(self) -> Dict[str, Any]:
+        """Return the settings of the schedule and of the underlying noise model."""
+        return {
+            "seed": self.seed,
+            "schedule": repr(self.schedule),
+            "noise_model": self.noise_model.__class__.__name__,
+            "noise_model_params": self.noise_model.describe_parameters(),
+        }

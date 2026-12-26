@@ -29,10 +29,10 @@ Mathematical Algorithms:
        - Disadvantages: Requires the entire sequence length beforehand, periodic boundary effects.
 
     2. Voss-McCartney Algorithm (Time Domain):
-       - A cascaded structure of $K$ independent white noise generators (random walks) running
-         at power-of-two sub-harmonics of the sampling frequency.
-       - The generators are updated at progressive octave rates (e.g. generator $k$ is updated
-         every $2^k$ samples).
+       - A cascaded structure of $K$ independent white noise generators running at power-of-two
+         sub-harmonics of the sampling frequency.
+       - The generators are updated at progressive octave rates: generator $k$ holds its value
+         for $2^k$ samples, starting with plain white noise ($k = 0$).
        - The output is the sum of all generators:
          $$y[n] = \\sum_{k=0}^{K-1} u_k[n]$$
        - Advantages: Real-time, streaming-friendly.
@@ -46,13 +46,14 @@ Mathematical Algorithms:
        - Disadvantages: Harder to generalize to arbitrary exponents.
 """
 
-from typing import Optional, Union, List, Tuple
+import warnings
+from dataclasses import replace
+from typing import Optional, Union
 import numpy as np
 from scipy import signal as sp_signal
 from biosignal_simulator.noise.base import BaseNoiseModel
 from biosignal_simulator.core.config import ColoredNoiseConfig
 from biosignal_simulator.core.math_utils import normalize_to_rms, spectral_shape
-from biosignal_simulator.utils.validation import validate_config
 
 class ColoredNoise(BaseNoiseModel):
     """
@@ -81,11 +82,7 @@ class ColoredNoise(BaseNoiseModel):
         **kwargs :
             Alternative parameters passed to ColoredNoiseConfig if config is None.
         """
-        if config is None:
-            config = ColoredNoiseConfig(**kwargs)
-        else:
-            validate_config(config)
-            
+        config = self._resolve_config(config, ColoredNoiseConfig, kwargs)
         super().__init__(seed=config.seed)
         self.config = config
         
@@ -132,12 +129,21 @@ class ColoredNoise(BaseNoiseModel):
         exponent = self.config.exponent
         method = self.config.method.lower().strip()
         
+        # The time-domain methods exist only for certain exponents
+        available = {"iir": (1.0, 2.0), "voss": (1.0,)}.get(method)
+        if available is not None and not np.any(np.isclose(exponent, available)):
+            warnings.warn(
+                f"method='{method}' supports the exponent(s) {available}, not {exponent:g}; using 'fft'.",
+                UserWarning,
+                stacklevel=2,
+            )
+
         # 1. Select and run the core generation algorithm
         if method == "iir" and np.isclose(exponent, 1.0):
-            # Optimized 3-pole/3-zero pink noise filter (Voss-McCartney alternative)
-            # Fits -3dB/octave slope between 0.001 * fs/2 and fs/2
+            # Optimized 3-pole/3-zero pink noise filter (J.O. Smith, "Spectral Audio Signal
+            # Processing"), fits the -3 dB/octave slope between about 0.001 * fs/2 and fs/2
             white = self.rng.normal(0.0, 1.0, size=n_samples)
-            b = [0.049922035, -0.095993537, 0.050293873, -0.005082711]
+            b = [0.049922035, -0.095993537, 0.050612699, -0.004408786]
             a = [1.0, -2.494956002, 2.017265875, -0.522189400]
             colored = sp_signal.lfilter(b, a, white)
             
@@ -184,7 +190,7 @@ class ColoredNoise(BaseNoiseModel):
             2-D noise array of shape (n_channels, n_samples).
         """
         if n_channels <= 0 or n_samples <= 0:
-            return np.empty((n_channels, 0), dtype=np.float64)
+            return np.empty((max(n_channels, 0), 0), dtype=np.float64)
             
         # Generate independent colored noise per channel
         noise_matrix = np.zeros((n_channels, n_samples))
@@ -212,7 +218,8 @@ class ColoredNoise(BaseNoiseModel):
         each octave value to be overwritten every other step regardless of the
         intended update frequency, degrading spectral accuracy for large n_samples.
         The correct implementation keeps one value per octave, updated only at
-        its power-of-two step interval.
+        its power-of-two step interval. White noise updated at every sample completes the
+        cascade; without it the spectrum falls too steeply near the Nyquist frequency.
         """
         # Determine number of octaves based on sample count (max 16)
         num_octaves = min(16, int(np.ceil(np.log2(max(n_samples, 2)))))
@@ -239,8 +246,34 @@ class ColoredNoise(BaseNoiseModel):
                     new_val = self.rng.normal(0.0, 1.0)
                     octave_values[octave_to_update] = new_val
                     current_sum += (new_val - old_val)
-                    
-        return output
+
+        return output + self.rng.normal(0.0, 1.0, size=n_samples)
+
+
+def _named_color_config(
+    exponent: float,
+    std: Union[float, ColoredNoiseConfig],
+    method: str,
+    seed: Optional[int],
+    config: Optional[ColoredNoiseConfig]
+) -> ColoredNoiseConfig:
+    """
+    Configuration of a noise color with a fixed exponent.
+
+    It is built from the single parameters or taken from a `ColoredNoiseConfig`, which may
+    also be the first positional argument as for the other noise models. Parameters that
+    differ from their defaults override the config; the exponent of the color always applies.
+    """
+    overrides = {"exponent": exponent}
+    if isinstance(std, ColoredNoiseConfig):
+        config = std
+    elif std != 1.0 or config is None:
+        overrides["std"] = std
+    if method != "fft":
+        overrides["method"] = method
+    if seed is not None:
+        overrides["seed"] = seed
+    return replace(config or ColoredNoiseConfig(), **overrides)
 
 
 class PinkNoise(ColoredNoise):
@@ -250,9 +283,15 @@ class PinkNoise(ColoredNoise):
     Power decreases by 3 dB per octave. Very common in biological and brain systems.
     """
     
-    def __init__(self, std: float = 1.0, method: str = "fft", seed: Optional[int] = None, **kwargs):
-        cfg = ColoredNoiseConfig(exponent=1.0, std=std, method=method, seed=seed)
-        super().__init__(config=cfg, **kwargs)
+    def __init__(
+        self,
+        std: float = 1.0,
+        method: str = "fft",
+        seed: Optional[int] = None,
+        config: Optional[ColoredNoiseConfig] = None,
+        **kwargs
+    ):
+        super().__init__(config=_named_color_config(1.0, std, method, seed, config), **kwargs)
 
 
 class BrownNoise(ColoredNoise):
@@ -262,9 +301,15 @@ class BrownNoise(ColoredNoise):
     Power decreases by 6 dB per octave. Models physical diffusion and baseline drift.
     """
     
-    def __init__(self, std: float = 1.0, method: str = "fft", seed: Optional[int] = None, **kwargs):
-        cfg = ColoredNoiseConfig(exponent=2.0, std=std, method=method, seed=seed)
-        super().__init__(config=cfg, **kwargs)
+    def __init__(
+        self,
+        std: float = 1.0,
+        method: str = "fft",
+        seed: Optional[int] = None,
+        config: Optional[ColoredNoiseConfig] = None,
+        **kwargs
+    ):
+        super().__init__(config=_named_color_config(2.0, std, method, seed, config), **kwargs)
 
 
 class BlueNoise(ColoredNoise):
@@ -274,9 +319,15 @@ class BlueNoise(ColoredNoise):
     Power increases by 3 dB per octave. Models high-frequency quantization error/dither.
     """
     
-    def __init__(self, std: float = 1.0, method: str = "fft", seed: Optional[int] = None, **kwargs):
-        cfg = ColoredNoiseConfig(exponent=-1.0, std=std, method=method, seed=seed)
-        super().__init__(config=cfg, **kwargs)
+    def __init__(
+        self,
+        std: float = 1.0,
+        method: str = "fft",
+        seed: Optional[int] = None,
+        config: Optional[ColoredNoiseConfig] = None,
+        **kwargs
+    ):
+        super().__init__(config=_named_color_config(-1.0, std, method, seed, config), **kwargs)
 
 
 class VioletNoise(ColoredNoise):
@@ -286,6 +337,12 @@ class VioletNoise(ColoredNoise):
     Power increases by 6 dB per octave. Models high-frequency sensor thermal dynamics.
     """
     
-    def __init__(self, std: float = 1.0, method: str = "fft", seed: Optional[int] = None, **kwargs):
-        cfg = ColoredNoiseConfig(exponent=-2.0, std=std, method=method, seed=seed)
-        super().__init__(config=cfg, **kwargs)
+    def __init__(
+        self,
+        std: float = 1.0,
+        method: str = "fft",
+        seed: Optional[int] = None,
+        config: Optional[ColoredNoiseConfig] = None,
+        **kwargs
+    ):
+        super().__init__(config=_named_color_config(-2.0, std, method, seed, config), **kwargs)

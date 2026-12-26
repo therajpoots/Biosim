@@ -32,43 +32,54 @@ Mathematical Formulations:
          - $\\mathcal{Q}$ represents ADC Quantization roundoff and noise shaping.
 """
 
+import warnings
 from typing import List, Dict, Any, Optional, Tuple, Union
 import numpy as np
-from biosignal_simulator.core.base import BaseSignal, BaseNoiseModel
+from biosignal_simulator.core.base import BaseSignal, BaseNoiseModel, snr_gain
 from biosignal_simulator.core.record import SignalRecord
 from biosignal_simulator.noise.quantization import QuantizationNoise
 from biosignal_simulator.noise.wearable import SensorDetachmentNoise, PacketLossNoise
-from biosignal_simulator.composer.scheduler import NoiseScheduler, BaseSchedule
-from biosignal_simulator.composer.snr_controller import SNRController, DynamicSNRController
+from biosignal_simulator.composer.scheduler import BaseSchedule
+from biosignal_simulator.composer.snr_controller import dynamic_snr_gain
+
+NoiseEntry = Union[BaseNoiseModel, Tuple[BaseNoiseModel, float]]
+
 
 class SignalMixer:
     """
     Physiological Signal and Noise Composition Orchestrator.
-    
+
     Manages composition of clean single-source or multi-source composite signals,
     scales and modulates additive noises (stationary or scheduled), injects transient
     artifacts, applies wearable dropouts/detachments, and processes ADC discretization.
     """
-    
+
+    # Models that act on the recorded signal instead of adding to it, in physical order
+    _CASCADE = (SensorDetachmentNoise, PacketLossNoise, QuantizationNoise)
+
     def __init__(
         self,
         signal_generator: BaseSignal,
-        noise_models: List[BaseNoiseModel],
+        noise_models: List[NoiseEntry],
         target_snr_db: Optional[Union[float, BaseSchedule]] = None,
         composite_signals: Optional[List[Tuple[BaseSignal, float]]] = None,
         metadata: Optional[Dict[str, Any]] = None
     ):
         """
         Initialize the Signal Mixer.
-        
+
         Parameters
         ----------
         signal_generator : BaseSignal
-            The primary physiological signal generator.
-        noise_models : List[BaseNoiseModel]
-            List of noise models to apply during composition.
+            The primary physiological signal generator. Its current realisation is used.
+        noise_models : List[BaseNoiseModel or Tuple[BaseNoiseModel, float]]
+            List of noise models to apply during composition. A pair (model, snr_db) scales
+            that model to its own SNR; other models keep their configured amplitude.
         target_snr_db : Optional[float or BaseSchedule]
-            Target SNR in dB. Can be a static float or a time-varying Schedule.
+            Target SNR of the sum of all additive noises in dB. Can be a static float or a
+            time-varying Schedule. Sensor detachment, packet loss and quantization come on
+            top and are not scaled. The power is the mean squared amplitude including any
+            offset, e.g. the tonic level of EDA.
         composite_signals : Optional[List[Tuple[BaseSignal, float]]]
             Additional clean signals to mix with the primary signal.
             Each element is a tuple of (signal_generator, coupling_factor).
@@ -77,7 +88,7 @@ class SignalMixer:
             Additional custom annotations or experimental metadata.
         """
         self.signal_generator = signal_generator
-        self.noise_models = noise_models
+        self.noise_models = noise_models if noise_models is not None else []
         self.target_snr_db = target_snr_db
         self.composite_signals = composite_signals or []
         self.metadata = metadata or {}
@@ -85,248 +96,151 @@ class SignalMixer:
     def mix(self) -> SignalRecord:
         """
         Synthesize, scale, compose, and package the physiological signal and noise components.
-        
+
         Returns
         -------
         SignalRecord
-            The completed, fully validated and characterized simulation record.
+            The completed, fully validated and characterized simulation record. Its noise
+            components add up to `noisy - clean`.
         """
-        # 1. Generate primary clean signal
-        clean_primary = self.signal_generator.generate_cached()
         fs = self.signal_generator.fs
-        t = self.signal_generator.t
-        n_samples = clean_primary.shape[-1]
-        
-        # 2. Build composite clean signal if extra sources are provided
-        clean = clean_primary.copy()
-        for extra_gen, coupling in self.composite_signals:
-            extra_clean = extra_gen.generate_cached()
-            
-            # Resample if sampling rates are mismatched
-            if not np.isclose(extra_gen.fs, fs):
-                extra_clean = extra_gen.resample(fs)
-                
-            # Truncate or pad to match primary length
-            if extra_clean.shape[-1] != n_samples:
-                if extra_clean.ndim == 2:
-                    extra_clean = extra_clean[:, :n_samples]
-                    if extra_clean.shape[-1] < n_samples:
-                        pad = np.zeros((extra_clean.shape[0], n_samples - extra_clean.shape[-1]))
-                        extra_clean = np.hstack((extra_clean, pad))
-                else:
-                    extra_clean = extra_clean[:n_samples]
-                    if len(extra_clean) < n_samples:
-                        extra_clean = np.pad(extra_clean, (0, n_samples - len(extra_clean)))
-                        
-            # Match channel dimensions
-            if clean.ndim == 2 and extra_clean.ndim == 1:
-                # Project 1D composite clean to all target channels
-                for c in range(clean.shape[0]):
-                    clean[c] += coupling * extra_clean
-            elif clean.ndim == 2 and extra_clean.ndim == 2:
-                # Mix channel-wise, wrapping around if channels mismatch
-                n_ch_target = clean.shape[0]
-                n_ch_extra = extra_clean.shape[0]
-                for c in range(n_ch_target):
-                    clean[c] += coupling * extra_clean[c % n_ch_extra]
-            else:
-                # Target is 1D, take first channel of extra if it's 2D
-                if extra_clean.ndim == 2:
-                    clean += coupling * extra_clean[0]
-                else:
-                    clean += coupling * extra_clean
+        clean = self._compose_clean()
 
-        # --- Categorize Noise Models ---
-        additive_models = []
-        quant_model: Optional[QuantizationNoise] = None
-        detachment_model: Optional[SensorDetachmentNoise] = None
-        packet_loss_model: Optional[PacketLossNoise] = None
-        
-        for m in self.noise_models:
-            if isinstance(m, QuantizationNoise):
-                quant_model = m
-            elif isinstance(m, SensorDetachmentNoise):
-                detachment_model = m
-            elif isinstance(m, PacketLossNoise):
-                packet_loss_model = m
+        # Sort the models into additive noises and the recording cascade
+        additive: Dict[str, Tuple[BaseNoiseModel, Optional[float]]] = {}
+        cascade: Dict[str, BaseNoiseModel] = {}
+        noise_params: Dict[str, Any] = {}
+        for name, model, snr_db in self._named_models():
+            if isinstance(model, self._CASCADE):
+                if snr_db is not None:
+                    raise ValueError(f"{model.__class__.__name__} acts on the signal and cannot be scaled to an SNR.")
+                cascade[name] = model
             else:
-                additive_models.append(m)
+                additive[name] = (model, snr_db)
+            noise_params[name] = model.describe_parameters()
 
-        # 3. Generate additive noise components
+        # Additive noise components, scaled one by one and as a whole
         noise_components: Dict[str, np.ndarray] = {}
-        total_additive_noise = np.zeros_like(clean)
-        
-        for model in additive_models:
-            name = model.__class__.__name__
-            base_name = name
-            counter = 1
-            while name in noise_components:
-                name = f"{base_name}_{counter}"
-                counter += 1
-                
-            # Synthesize noise matching shape of composite clean signal
-            if clean.ndim == 2:
-                n_ch = clean.shape[0]
-                noise_val = np.zeros_like(clean)
-                for c in range(n_ch):
-                    noise_val[c] = model.generate(n_samples, fs)
-            else:
-                noise_val = model.generate(n_samples, fs)
-                
-            noise_components[name] = noise_val
-            total_additive_noise += noise_val
-
-        # 4. Apply SNR Scaling
+        for name, (model, snr_db) in additive.items():
+            noise = model._generate_like(clean, fs)
+            if snr_db is not None:
+                noise = noise * snr_gain(noise, clean, float(snr_db))
+            noise_components[name] = noise
         if self.target_snr_db is not None:
-            if isinstance(self.target_snr_db, BaseSchedule):
-                # Apply Dynamic SNR scheduling
-                # Wrap noise in a dummy generator to use DynamicSNRController
-                # B-06 FIX: DummyNoise must return a 1D slice for the channel
-                # requested by DynamicSNRController, not the full 2D array.
-                class DummyNoise(BaseNoiseModel):
-                    def __init__(self, raw_n):
-                        super().__init__()
-                        self.raw_n = raw_n
-                        self._channel_idx = 0  # current channel being processed
-                    def generate(self, n_s, f_s):
-                        if self.raw_n.ndim == 2:
-                            return self.raw_n[self._channel_idx]
-                        return self.raw_n
-                        
-                dummy = DummyNoise(total_additive_noise)
-                controller = DynamicSNRController(dummy, self.target_snr_db, window_duration_s=0.4)
-                
-                if clean.ndim == 2:
-                    scaled_noise = np.zeros_like(total_additive_noise)
-                    for c in range(clean.shape[0]):
-                        dummy._channel_idx = c
-                        scaled_noise[c] = controller.apply(clean[c], fs)
-                        scaled_noise[c] -= clean[c]  # controller returns clean+noise; extract noise
-                    # Apportion scaling to individual components
-                    p_total_raw = np.mean(np.square(total_additive_noise))
-                    if p_total_raw > 1e-15:
-                        scale_envelope = scaled_noise / (total_additive_noise + 1e-15)
-                        for name in noise_components:
-                            noise_components[name] *= scale_envelope
-                        total_additive_noise = scaled_noise
-                else:
-                    scaled_noise = controller.apply(clean, fs)
-                    # Apportion scaling to individual components
-                    p_total_raw = np.mean(np.square(total_additive_noise))
-                    if p_total_raw > 1e-15:
-                        scale_envelope = scaled_noise / (total_additive_noise + 1e-15)
-                        for name in noise_components:
-                            noise_components[name] *= scale_envelope
-                        total_additive_noise = scaled_noise
-            else:
-                # Apply static SNR scaling
-                snr = float(self.target_snr_db)
-                p_signal = np.mean(np.square(clean))
-                p_noise_raw = np.mean(np.square(total_additive_noise))
-                
-                if p_signal <= 1e-15:
-                    p_signal = 1e-15
-                    
-                p_noise_target = p_signal * (10.0 ** (-snr / 10.0))
-                
-                if p_noise_raw > 1e-15:
-                    scale = np.sqrt(p_noise_target / p_noise_raw)
-                else:
-                    scale = 1.0
-                    
-                for name in noise_components:
-                    noise_components[name] *= scale
-                total_additive_noise *= scale
+            self._scale_to_target(noise_components, clean, fs)
 
-        # Mix clean signal and additive noise
-        noisy = clean + total_additive_noise
+        noisy = clean + sum(noise_components.values(), np.zeros_like(clean))
 
-        # 5. Apply Sensor Detachment (Suppression)
-        if detachment_model is not None:
-            if clean.ndim == 2:
-                det_errors = np.zeros_like(clean)
-                for c in range(clean.shape[0]):
-                    noisy[c], det_err = detachment_model.apply(noisy[c], fs)
-                    det_errors[c] = det_err
-                noise_components['SensorDetachmentNoise'] = det_errors
-            else:
-                noisy, det_err = detachment_model.apply(noisy, fs)
-                noise_components['SensorDetachmentNoise'] = det_err
+        # Physical cascade: sensor detachment, wireless packet loss, analog-to-digital converter
+        for model_class in self._CASCADE:
+            for name, model in cascade.items():
+                if isinstance(model, model_class):
+                    arguments = (noisy, fs) if model_class is SensorDetachmentNoise else (noisy,)
+                    noisy, noise_components[name] = model.apply(*arguments)
 
-        # 6. Apply Packet Loss
-        if packet_loss_model is not None:
-            if clean.ndim == 2:
-                loss_errors = np.zeros_like(clean)
-                for c in range(clean.shape[0]):
-                    noisy[c], loss_err = packet_loss_model.apply(noisy[c])
-                    loss_errors[c] = loss_err
-                noise_components['PacketLossNoise'] = loss_errors
-            else:
-                noisy, loss_err = packet_loss_model.apply(noisy)
-                noise_components['PacketLossNoise'] = loss_err
-
-        # 7. Apply Quantization (ADC)
-        if quant_model is not None:
-            if clean.ndim == 2:
-                q_errors = np.zeros_like(clean)
-                for c in range(clean.shape[0]):
-                    noisy[c], q_err = quant_model.apply(noisy[c])
-                    q_errors[c] = q_err
-                noise_components['QuantizationNoise'] = q_errors
-            else:
-                noisy, q_err = quant_model.apply(noisy)
-                noise_components['QuantizationNoise'] = q_err
-
-        # 8. Compute achieved SNR statistics
+        # Achieved SNR statistics
         p_noise_actual = np.mean(np.square(noisy - clean))
         p_sig_actual = np.mean(np.square(clean))
-        if p_noise_actual > 1e-15 and p_sig_actual > 1e-15:
-            achieved_snr = 10.0 * np.log10(p_sig_actual / p_noise_actual)
-        else:
-            achieved_snr = None
+        achieved_snr = None
+        if p_noise_actual > 0.0 and p_sig_actual > 0.0:
+            achieved_snr = float(10.0 * np.log10(p_sig_actual / p_noise_actual))
 
-        # 9. Extract Diagnostics and Parameters
-        signal_params = {}
-        if hasattr(self.signal_generator, 'config') and self.signal_generator.config:
-            from dataclasses import asdict
-            signal_params = asdict(self.signal_generator.config)
-            
-        noise_params = {}
-        for m in self.noise_models:
-            name = m.__class__.__name__
-            if hasattr(m, 'config') and m.config:
-                from dataclasses import asdict
-                noise_params[name] = asdict(m.config)
+        # Annotations go to the record; the dictionary of the caller stays unchanged
+        metadata = dict(self.metadata)
+        metadata['diagnostics'] = self._run_signal_diagnostics(clean, noisy, fs)
+        if self.composite_signals:
+            metadata['composite_signals'] = [
+                {
+                    'signal_type': self._signal_type(generator),
+                    'coupling': float(coupling),
+                    'signal_params': generator.describe_parameters(),
+                }
+                for generator, coupling in self.composite_signals
+            ]
 
-        # Run clinical diagnostics (stored in metadata)
-        diagnostics = self._run_signal_diagnostics(clean, noisy, fs)
-        self.metadata['diagnostics'] = diagnostics
-        
-        # Primary signal identifier
-        sig_type_name = self.signal_generator.__class__.__name__.replace('Generator', '').lower()
-
-        # B-14 FIX: BaseSchedule objects are not JSON-serialisable.
-        # Store a safe scalar or string representation instead.
-        if isinstance(self.target_snr_db, BaseSchedule):
-            serialisable_target_snr = repr(self.target_snr_db)
-        elif self.target_snr_db is None:
-            serialisable_target_snr = None
-        else:
-            serialisable_target_snr = float(self.target_snr_db)
+        # B-14 FIX: BaseSchedule objects are not JSON-serialisable; their text form is
+        target_snr = self.target_snr_db
+        if isinstance(target_snr, BaseSchedule):
+            target_snr = repr(target_snr)
+        elif target_snr is not None:
+            target_snr = float(target_snr)
 
         return SignalRecord(
-            signal_type=sig_type_name,
+            signal_type=self._signal_type(self.signal_generator),
             fs=fs,
-            t=t,
+            t=self.signal_generator.t,
             clean=clean,
             noisy=noisy,
             noise_components=noise_components,
-            signal_params=signal_params,
+            signal_params=self.signal_generator.describe_parameters(),
             noise_params=noise_params,
             snr_db=achieved_snr,
-            target_snr_db=serialisable_target_snr,
-            metadata=self.metadata
+            target_snr_db=target_snr,
+            metadata=metadata
         )
+
+    @staticmethod
+    def _signal_type(generator: BaseSignal) -> str:
+        """Signal identifier of a generator, e.g. 'ecg' for ECGGenerator."""
+        return generator.__class__.__name__.replace('Generator', '').lower()
+
+    def _named_models(self) -> List[Tuple[str, BaseNoiseModel, Optional[float]]]:
+        """List (unique name, model, own SNR) for all noise models; repeated classes are numbered."""
+        named = []
+        counts: Dict[str, int] = {}
+        for entry in self.noise_models:
+            model, snr_db = entry if isinstance(entry, (tuple, list)) else (entry, None)
+            if not isinstance(model, BaseNoiseModel):
+                raise TypeError(f"Noise models must be BaseNoiseModel instances, got {type(model).__name__}.")
+            base_name = model.__class__.__name__
+            count = counts.get(base_name, 0)
+            counts[base_name] = count + 1
+            named.append((f"{base_name}_{count}" if count else base_name, model, snr_db))
+        return named
+
+    def _compose_clean(self) -> np.ndarray:
+        """Add the composite signals to the current realisation of the primary generator."""
+        clean = np.array(self.signal_generator.generate_cached(), dtype=np.float64)
+        n_samples = clean.shape[-1]
+        fs = self.signal_generator.fs
+
+        for extra_gen, coupling in self.composite_signals:
+            # Resample if sampling rates are mismatched
+            extra = extra_gen.generate_cached() if np.isclose(extra_gen.fs, fs) else extra_gen.resample(fs)
+
+            # Truncate or pad with zeros to match the primary length
+            extra = np.atleast_2d(extra)[:, :n_samples]
+            extra = np.pad(extra, ((0, 0), (0, n_samples - extra.shape[-1])))
+
+            if clean.ndim == 2:
+                # Mix channel-wise, wrapping around if there are fewer extra channels
+                clean += coupling * extra[np.arange(len(clean)) % len(extra)]
+            else:
+                clean += coupling * extra[0]
+        return clean
+
+    def _scale_to_target(self, components: Dict[str, np.ndarray], clean: np.ndarray, fs: float) -> None:
+        """Scale all additive components (in place) so that their sum has the target SNR."""
+        total = sum(components.values(), np.zeros_like(clean))
+        if not np.any(total):
+            warnings.warn(
+                "target_snr_db has no effect: there is no additive noise to scale.",
+                UserWarning,
+                stacklevel=3,
+            )
+            return
+
+        if isinstance(self.target_snr_db, BaseSchedule):
+            # The local power is tracked for zero-mean noise, so each component is centred
+            for name, noise in components.items():
+                components[name] = noise - np.mean(noise, axis=-1, keepdims=True)
+            total = total - np.mean(total, axis=-1, keepdims=True)
+            gain = dynamic_snr_gain(total, clean, fs, self.target_snr_db, window_duration_s=0.4)
+        else:
+            gain = snr_gain(total, clean, float(self.target_snr_db))
+
+        for name in components:
+            components[name] = components[name] * gain
 
     def _run_signal_diagnostics(self, clean: np.ndarray, noisy: np.ndarray, fs: float) -> Dict[str, Any]:
         """Compute structural signal diagnostics and data quality indicators."""
@@ -346,9 +260,11 @@ class SignalMixer:
             clip_count = int(np.sum(np.abs(n_arr) >= clipping_threshold))
             clip_ratio = clip_count / len(n_arr)
             
+            # Undefined for a constant signal
+            is_constant = np.ptp(n_arr) == 0.0
             return {
-                'skewness': float(skew(n_arr)),
-                'kurtosis': float(kurtosis(n_arr)),
+                'skewness': 0.0 if is_constant else float(skew(n_arr)),
+                'kurtosis': 0.0 if is_constant else float(kurtosis(n_arr)),
                 'zero_crossing_rate_hz': float(zero_crossings),
                 'clipping_ratio': float(clip_ratio),
                 'rms_amplitude': float(np.sqrt(p_sig)),
