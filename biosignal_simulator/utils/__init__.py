@@ -4,6 +4,7 @@ from biosignal_simulator.utils.validation import (
     validate_physiological_bounds,
     generate_validation_report_html,
     SignalIntegrityChecker,
+    PhysiologicalValidator,
     ValidationReport
 )
 from biosignal_simulator.utils.visualization import (

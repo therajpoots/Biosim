@@ -1,3 +1,4 @@
+from biosignal_simulator._version import __version__
 from biosignal_simulator.core import (
     BaseSignal,
     BaseNoiseModel,
@@ -23,7 +24,9 @@ from biosignal_simulator.core import (
     LightLeakageConfig,
     PacketLossConfig,
     ConfigSerializer,
-    BenchmarkSuite
+    BenchmarkSuite,
+    sweep_config,
+    ClinicalPresets
 )
 from biosignal_simulator.signals import (
     ECGGenerator,
@@ -64,27 +67,31 @@ from biosignal_simulator.composer import (
     SignalMixer,
     SNRController,
     CompositeSNRController,
+    DynamicSNRController,
     NoiseScheduler,
     StepSchedule,
     RampSchedule,
     PeriodicSchedule,
+    SigmoidSchedule,
+    StochasticSchedule,
+    CompositeSchedule,
     ArtifactInjector
 )
-from biosignal_simulator.io import BiosignalExporter, BiosignalImporter
+from biosignal_simulator.io import BiosignalExporter, BiosignalImporter, save_record, load_record
 from biosignal_simulator.utils import (
+    validate_signal,
+    generate_validation_report_html,
     plot_record,
     plot_psd_comparison,
     plot_noise_characterization,
     plot_snr_sweep,
-    plot_filter_response
+    plot_filter_response,
+    plot_multi_lead_ecg,
+    plot_eeg_spectrogram_and_bands,
+    plot_emg_fatigue_indicators,
+    plot_eda_decomposition,
+    generate_interactive_html_dashboard
 )
 
 list_generators = BaseSignal.list_generators
 get_generator = BaseSignal.get_generator
-
-try:
-    from importlib.metadata import version as _version
-    __version__ = _version("biosignal-simulator")
-except Exception:
-    __version__ = "0.1.3"
-

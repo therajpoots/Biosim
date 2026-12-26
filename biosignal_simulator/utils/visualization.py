@@ -5,10 +5,12 @@ This module provides standard static plotting tools using matplotlib, and intera
 HTML dashboard exporters for analyzing physiological waveforms and noise components.
 
 Features:
-1. 12-Lead ECG Plotting:
-   Arranges ECG channels into clinical 3x4 + 1 rhythm layout with standardized grid markings.
-   - Standard paper speed: 25 mm/s (0.04 s per 1 mm small grid, 0.2 s per 5 mm large grid).
-   - Standard gain: 10 mm/mV (0.1 mV per 1 mm small grid, 0.5 mV per 5 mm large grid).
+1. Multi-Lead ECG Plotting:
+   Arranges 12-lead records in the clinical 3x4 + rhythm strip layout and all other
+   records with one channel per row, on an ECG paper grid. Proportions are those of a
+   printed ECG with 25 mm/s and 10 mm/mV:
+   - Small squares (1 mm): 0.04 s x 0.1 mV.
+   - Large squares (5 mm): 0.2 s x 0.5 mV.
 
 2. EEG Time-Frequency Analysis:
    Renders spectrogram panels side-by-side with relative power bands.
@@ -21,17 +23,28 @@ Features:
    allowing users to drag-to-zoom, pan, toggle signals, and view tooltips offline.
 """
 
-import os
-import json
 import datetime
-from typing import Dict, List, Tuple, Any, Optional
+import html
+import json
+import math
+import os
+import re
+from typing import Any, Dict, List, Optional
+
 import numpy as np
-
-_trapz = getattr(np, 'trapezoid', getattr(np, 'trapz', None))
-
-from biosignal_simulator.core.record import SignalRecord
-from biosignal_simulator.metrics.spectral import compute_psd
 from scipy import signal as sp_signal
+from scipy.stats import linregress
+
+from biosignal_simulator.core.math_utils import autocorrelation, zero_phase_sosfilt
+from biosignal_simulator.core.record import SignalRecord
+from biosignal_simulator.metrics.spectral import compute_mean_frequency, compute_median_frequency
+from biosignal_simulator.utils.validation import PhysiologicalValidator
+
+# Dark theme shared by the figures
+_FIGURE_COLOR = '#0f172a'
+_PANEL_COLOR = '#111827'
+_TEXT_COLOR = '#e2e8f0'
+_LABEL_COLOR = '#94a3b8'
 
 
 def _check_matplotlib():
@@ -46,10 +59,38 @@ def _check_matplotlib():
     return plt
 
 
-def plot_record(record: SignalRecord, show_components: bool = True, fig_kwargs: Optional[Dict[str, Any]] = None) -> object:
+def _style_axes(ax: Any, title: str = "", xlabel: str = "", ylabel: str = "", fontsize: int = 12) -> None:
+    """Apply the dark theme and the labels to a panel."""
+    ax.set_facecolor(_PANEL_COLOR)
+    ax.tick_params(colors=_LABEL_COLOR)
+    ax.grid(True, alpha=0.15, color=_TEXT_COLOR)
+    if title:
+        ax.set_title(title, color=_TEXT_COLOR, fontsize=fontsize)
+    if xlabel:
+        ax.set_xlabel(xlabel, color=_LABEL_COLOR)
+    if ylabel:
+        ax.set_ylabel(ylabel, color=_LABEL_COLOR)
+
+
+def _add_legend(ax: Any) -> None:
+    """Legend in the colours of the dark theme."""
+    ax.legend(facecolor='#1e293b', edgecolor='none', labelcolor=_TEXT_COLOR)
+
+
+def _get_channel(samples: np.ndarray, channel: int = 0) -> np.ndarray:
+    """One channel of a 1-D or (channels, samples) array."""
+    return samples if samples.ndim == 1 else samples[channel]
+
+
+def plot_record(
+    record: SignalRecord,
+    show_components: bool = True,
+    fig_kwargs: Optional[Dict[str, Any]] = None,
+    channel: int = 0
+) -> object:
     """
     Plot the clean signal, noisy signal, and optionally the individual noise components.
-    
+
     Parameters
     ----------
     record : SignalRecord
@@ -58,529 +99,489 @@ def plot_record(record: SignalRecord, show_components: bool = True, fig_kwargs: 
         If True, plots each individual noise component in a separate panel.
     fig_kwargs : Optional[Dict[str, Any]]
         Optional arguments passed to matplotlib subplots.
-        
+    channel : int
+        Channel to plot of a multi-channel record.
+
     Returns
     -------
     matplotlib.figure.Figure
         The constructed figure object.
     """
     plt = _check_matplotlib()
-    
-    # Check dimensions
-    clean_data = record.clean
-    noisy_data = record.noisy
-    
-    # Handle multi-channel: take first channel for standard plot
-    if clean_data.ndim > 1:
-        clean_data = clean_data[0]
-        noisy_data = noisy_data[0]
-        noise_keys = list(record.noise_components.keys())
-        noise_comps = {k: (v[0] if v.ndim > 1 else v) for k, v in record.noise_components.items()}
-    else:
-        noise_keys = list(record.noise_components.keys())
-        noise_comps = record.noise_components
-        
-    n_panels = 2
-    if show_components:
-        n_panels += len(noise_keys)
-        
-    fk = fig_kwargs or {}
-    if 'figsize' not in fk:
-        fk['figsize'] = (12, 2.2 * n_panels)
-        
-    fig, axes = plt.subplots(n_panels, 1, sharex=True, **fk)
-    if n_panels == 1:
-        axes = [axes]
-        
+    if not 0 <= channel < record.n_channels:
+        raise ValueError(f"channel must be between 0 and {record.n_channels - 1}, got {channel}.")
+
+    components = record.noise_components if show_components else {}
+    n_panels = 2 + len(components)
+    fig, axes = plt.subplots(
+        n_panels, 1, **{'sharex': True, 'figsize': (12, 2.2 * n_panels), **(fig_kwargs or {})}
+    )
+    axes = np.ravel(axes)
+    fig.patch.set_facecolor(_FIGURE_COLOR)
+    amplitude_label = f"Amplitude ({record.unit})"
+    channel_text = f", channel {channel}" if record.n_channels > 1 else ""
+
     # Panel 1: Clean Signal
-    axes[0].plot(record.t, clean_data, color='#10b981', lw=1.5, label='Clean')
-    axes[0].set_title(f"Clean {record.signal_type.upper()} Signal (fs={record.fs:.1f} Hz)", color='#e2e8f0', fontsize=12)
-    axes[0].set_ylabel("Amplitude (mV)", color='#94a3b8')
-    axes[0].grid(True, alpha=0.15, color='#e2e8f0')
-    axes[0].tick_params(colors='#94a3b8')
-    axes[0].set_facecolor('#111827')
-    
+    axes[0].plot(record.t, _get_channel(record.clean, channel), color='#10b981', lw=1.5, label='Clean')
+    _style_axes(
+        axes[0], f"Clean {record.signal_type.upper()} Signal (fs={record.fs:g} Hz{channel_text})",
+        ylabel=amplitude_label
+    )
+
     # Panel 2: Noisy Signal
     snr_str = f" [SNR: {record.snr_db:.1f} dB]" if record.snr_db is not None else ""
-    axes[1].plot(record.t, noisy_data, color='#f59e0b', lw=1.5, label='Noisy')
-    axes[1].set_title(f"Noisy Signal{snr_str}", color='#e2e8f0', fontsize=12)
-    axes[1].set_ylabel("Amplitude (mV)", color='#94a3b8')
-    axes[1].grid(True, alpha=0.15, color='#e2e8f0')
-    axes[1].tick_params(colors='#94a3b8')
-    axes[1].set_facecolor('#111827')
-    
+    axes[1].plot(record.t, _get_channel(record.noisy, channel), color='#f59e0b', lw=1.5, label='Noisy')
+    _style_axes(axes[1], f"Noisy Signal{snr_str}", ylabel=amplitude_label)
+
     # Panel 3..N: Noise Components
-    if show_components:
-        for idx, key in enumerate(noise_keys):
-            ax = axes[2 + idx]
-            ax.plot(record.t, noise_comps[key], color='#ef4444', lw=1.0)
-            ax.set_title(f"Noise Component: {key}", color='#e2e8f0', fontsize=11)
-            ax.set_ylabel("Amplitude", color='#94a3b8')
-            ax.grid(True, alpha=0.15, color='#e2e8f0')
-            ax.tick_params(colors='#94a3b8')
-            ax.set_facecolor('#111827')
-            
-    axes[-1].set_xlabel("Time (s)", color='#94a3b8')
-    fig.patch.set_facecolor('#0f172a')
-    plt.tight_layout()
+    for ax, (name, component) in zip(axes[2:], components.items()):
+        ax.plot(record.t, _get_channel(component, channel), color='#ef4444', lw=1.0)
+        _style_axes(ax, f"Noise Component: {name}", ylabel=amplitude_label, fontsize=11)
+
+    axes[-1].set_xlabel("Time (s)", color=_LABEL_COLOR)
+    fig.tight_layout()
     return fig
 
 
 def plot_psd_comparison(signals_dict: Dict[str, np.ndarray], fs: float, fmin: float = 0.1, fmax: float = 100.0) -> object:
     """
     Overlay PSD of multiple signals on a single plot for comparison.
+
+    Parameters
+    ----------
+    signals_dict : Dict[str, np.ndarray]
+        Signals by label. The first channel of multi-channel signals is used.
+    fs : float
+        Sampling frequency in Hz.
+    fmin, fmax : float
+        Frequency range to show in Hz.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        The constructed figure object.
     """
     plt = _check_matplotlib()
-    
+
     fig, ax = plt.subplots(figsize=(10, 5))
-    fig.patch.set_facecolor('#0f172a')
-    ax.set_facecolor('#111827')
-    
+    fig.patch.set_facecolor(_FIGURE_COLOR)
+
     for label, sig in signals_dict.items():
-        # Handle multi-channel
-        if sig.ndim > 1:
-            sig = sig[0]
+        sig = _get_channel(np.asarray(sig, dtype=np.float64))
         f, psd = sp_signal.welch(sig - np.mean(sig), fs=fs, nperseg=min(1024, len(sig)))
         mask = (f >= fmin) & (f <= fmax)
         ax.semilogy(f[mask], psd[mask], label=label, lw=2, alpha=0.85)
-        
-    ax.set_title("Power Spectral Density (PSD) Comparison", color='#e2e8f0', fontsize=13)
-    ax.set_xlabel("Frequency (Hz)", color='#94a3b8')
-    ax.set_ylabel("Power/Frequency (dB/Hz)", color='#94a3b8')
-    ax.grid(True, which='both', alpha=0.15, color='#e2e8f0')
-    ax.tick_params(colors='#94a3b8')
-    ax.legend(facecolor='#1e293b', edgecolor='none', labelcolor='#e2e8f0')
-    plt.tight_layout()
+
+    _style_axes(
+        ax, "Power Spectral Density (PSD) Comparison",
+        "Frequency (Hz)", "Power Spectral Density (unit\u00b2/Hz)", fontsize=13
+    )
+    ax.grid(True, which='both', alpha=0.15, color=_TEXT_COLOR)
+    if signals_dict:
+        _add_legend(ax)
+    fig.tight_layout()
     return fig
 
 
 def plot_noise_characterization(noise_model: Any, n_samples: int, fs: float) -> object:
     """
     Generate a 4-panel analysis figure for verifying a noise model's mathematical properties.
+
+    Parameters
+    ----------
+    noise_model : Any
+        Object with a method `generate(n_samples, fs)`, such as the noise models of the library.
+    n_samples : int
+        Number of samples to generate.
+    fs : float
+        Sampling frequency in Hz.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        Time series, amplitude histogram, power spectral density and autocorrelation.
     """
     plt = _check_matplotlib()
-    
+
     # Generate noise
-    if hasattr(noise_model, 'generate'):
-        noise = noise_model.generate(n_samples, fs)
-    else:
+    if not hasattr(noise_model, 'generate'):
         raise ValueError("Provided noise_model does not have a generate method.")
-        
-    # Take first channel if multi-channel
-    if noise.ndim > 1:
-        noise = noise[0]
-        
+    noise = _get_channel(np.asarray(noise_model.generate(n_samples, fs)))
+
     t = np.arange(n_samples) / fs
-    
+
     fig, axes = plt.subplots(2, 2, figsize=(13, 8))
-    fig.patch.set_facecolor('#0f172a')
-    
-    for ax in axes.flat:
-        ax.set_facecolor('#111827')
-        ax.tick_params(colors='#94a3b8')
-        ax.grid(True, alpha=0.15, color='#e2e8f0')
-        
+    fig.patch.set_facecolor(_FIGURE_COLOR)
+
     # Panel 1: Time Series
     axes[0, 0].plot(t, noise, color='#ef4444', lw=0.8)
-    axes[0, 0].set_title("Time Series", color='#e2e8f0')
-    axes[0, 0].set_xlabel("Time (s)", color='#94a3b8')
-    axes[0, 0].set_ylabel("Amplitude", color='#94a3b8')
-    
+    _style_axes(axes[0, 0], "Time Series", "Time (s)", "Amplitude")
+
     # Panel 2: Histogram (Amplitude Distribution)
     axes[0, 1].hist(noise, bins=50, color='#8b5cf6', edgecolor='none', alpha=0.85)
-    axes[0, 1].set_title("Amplitude Histogram", color='#e2e8f0')
-    axes[0, 1].set_xlabel("Value", color='#94a3b8')
-    axes[0, 1].set_ylabel("Count", color='#94a3b8')
-    
+    _style_axes(axes[0, 1], "Amplitude Histogram", "Value", "Count")
+
     # Panel 3: Power Spectral Density
     f, psd = sp_signal.welch(noise - np.mean(noise), fs=fs, nperseg=min(1024, len(noise)))
-    axes[1, 0].loglog(f[f > 0], psd[f > 0], color='#10b981', lw=1.5)
-    axes[1, 0].set_title("Power Spectral Density (Log-Log)", color='#e2e8f0')
-    axes[1, 0].set_xlabel("Frequency (Hz)", color='#94a3b8')
-    axes[1, 0].set_ylabel("Power/Frequency", color='#94a3b8')
-    
+    if np.any(psd[1:] > 0.0):
+        axes[1, 0].loglog(f[1:], psd[1:], color='#10b981', lw=1.5)
+    _style_axes(axes[1, 0], "Power Spectral Density (Log-Log)", "Frequency (Hz)", "Power/Frequency (unit\u00b2/Hz)")
+
     # Panel 4: Autocorrelation Function
-    max_lag = min(500, n_samples - 1)
-    n_centered = noise - np.mean(noise)
-    var = np.var(noise)
-    if var > 1e-12:
-        autocorr = np.correlate(n_centered, n_centered, mode='full')
-        mid = len(autocorr) // 2
-        autocorr = autocorr[mid:mid + max_lag + 1] / (var * n_samples)
-    else:
-        autocorr = np.zeros(max_lag + 1)
-        autocorr[0] = 1.0
-        
-    lags = np.arange(0, max_lag + 1) / fs
-    axes[1, 1].plot(lags, autocorr, color='#f59e0b', lw=1.8)
-    axes[1, 1].set_title("Autocorrelation", color='#e2e8f0')
-    axes[1, 1].set_xlabel("Lag (s)", color='#94a3b8')
-    axes[1, 1].set_ylabel("Correlation Coefficient", color='#94a3b8')
-    
-    plt.suptitle(f"Characterization of {noise_model.__class__.__name__}", fontsize=14, color='#ffffff')
-    plt.tight_layout()
+    correlation = autocorrelation(noise, max_lag=500)
+    axes[1, 1].plot(np.arange(len(correlation)) / fs, correlation, color='#f59e0b', lw=1.8)
+    _style_axes(axes[1, 1], "Autocorrelation", "Lag (s)", "Correlation Coefficient")
+
+    fig.suptitle(f"Characterization of {noise_model.__class__.__name__}", fontsize=14, color='#ffffff')
+    fig.tight_layout()
     return fig
 
 
 def plot_snr_sweep(results: Any) -> object:
     """
-    Plot sweep results (RMSE, SNR Out, Correlation) vs Target SNR.
+    Plot the output SNR, RMSE and correlation of a parameter sweep.
+
+    Parameters
+    ----------
+    results : Any
+        Result table: a DataFrame such as the one returned by `BenchmarkSuite.run()` or
+        read from the CSV file of `biosignal-sim sweep`, a dictionary of columns, or a
+        list with one dictionary per run. The swept parameter is the first of
+        'snr_target_db', 'target_snr_db', 'sig_std', 'noise_std', 'snr_in', 'sweep_value'
+        and the other 'sig_*' and 'noise_*' columns with more than one value.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        The constructed figure object. Lines connect the mean of runs with the same
+        value of the swept parameter.
     """
     plt = _check_matplotlib()
-    
-    if isinstance(results, dict):
-        try:
-            import pandas as pd
-            df = pd.DataFrame(results)
-        except ImportError:
-            df = results
+
+    # Bring all accepted inputs to a dictionary of columns
+    if hasattr(results, 'to_dict'):
+        table = results.to_dict('list')
+    elif isinstance(results, dict):
+        table = {key: list(np.atleast_1d(values)) for key, values in results.items()}
     else:
-        df = results
-        
+        rows = list(results)
+        table = {key: [row.get(key, np.nan) for row in rows] for key in (rows[0] if rows else {})}
+    n_rows = max((len(values) for values in table.values()), default=0)
+
     fig, axes = plt.subplots(1, 3, figsize=(15, 4.5))
-    fig.patch.set_facecolor('#0f172a')
-    
-    for ax in axes:
-        ax.set_facecolor('#111827')
-        ax.tick_params(colors='#94a3b8')
-        ax.grid(True, alpha=0.15, color='#e2e8f0')
-        
-    x_col = None
-    for col in ['snr_target_db', 'sig_std', 'noise_std', 'snr_in']:
-        if col in df:
-            x_col = col
-            break
-    if x_col is None:
-        x = np.arange(len(df))
-        xlabel = "Experiment Index"
+    fig.patch.set_facecolor(_FIGURE_COLOR)
+
+    names = ['snr_target_db', 'target_snr_db', 'sig_std', 'noise_std', 'snr_in', 'sweep_value']
+    names += [name for name in table if str(name).startswith(('sig_', 'noise_'))]
+    present = [name for name in names if name in table]
+    x_name = next((name for name in present if len(set(map(str, table[name]))) > 1), present[0] if present else None)
+    x = table[x_name] if x_name else list(range(n_rows))
+    xlabel = x_name or "Experiment Index"
+    is_numeric = all(isinstance(value, (int, float, np.number)) for value in x)
+    x = np.array(x, dtype=np.float64 if is_numeric else str)
+
+    def find_column(*candidates: str) -> Optional[str]:
+        return next((name for name in candidates if name in table and name != x_name), None)
+
+    def draw(ax: Any, column: str, style: str, **options: Any) -> None:
+        """Points of all runs and a line through their means."""
+        y = np.array(table[column], dtype=np.float64)
+        positions, group = np.unique(x, return_inverse=True)
+        means = np.array([np.mean(y[group == i]) for i in range(len(positions))])
+        ax.plot(positions, means, style, **options)
+        if len(positions) < len(y):
+            ax.plot(x, y, '.', color=options.get('color'), alpha=0.4)
+
+    # Output SNR
+    snr_column = find_column('snr_out', 'snr_achieved_db', 'snr_wideband')
+    if snr_column:
+        draw(axes[0], snr_column, 'o-', color='#3b82f6', lw=2.5, ms=6, label='Output SNR')
+        if 'snr_in' in table and x_name != 'snr_in':
+            draw(axes[0], 'snr_in', '--', color='#64748b', label='Input SNR')
+        elif 'snr' in xlabel and is_numeric:
+            axes[0].plot(np.sort(x), np.sort(x), '--', color='#64748b', label='Input SNR')
     else:
-        x = df[x_col]
-        xlabel = x_col
-        
-    # Plot SNR Out
-    if 'snr_out' in df:
-        axes[0].plot(x, df['snr_out'], 'o-', color='#3b82f6', lw=2.5, ms=6)
-        if 'snr_in' in df:
-            axes[0].plot(x, df['snr_in'], '--', color='#64748b', label='Input SNR')
-            axes[0].legend(facecolor='#1e293b', edgecolor='none', labelcolor='#e2e8f0')
-        axes[0].set_title("Output SNR vs Input", color='#e2e8f0')
-        axes[0].set_ylabel("SNR (dB)", color='#94a3b8')
+        axes[0].text(0.5, 0.5, "snr_out missing", ha='center', va='center', color='#64748b', transform=axes[0].transAxes)
+    _style_axes(axes[0], "Output SNR", xlabel, "SNR (dB)")
+    if snr_column:
+        _add_legend(axes[0])
+
+    # RMSE
+    rmse_column = find_column('rmse_after', 'rmse')
+    if rmse_column:
+        draw(axes[1], rmse_column, 's-', color='#ef4444', lw=2.5, ms=6)
     else:
-        axes[0].text(0.5, 0.5, "snr_out missing", ha='center', va='center', color='#64748b')
-    axes[0].set_xlabel(xlabel, color='#94a3b8')
-    
-    # Plot RMSE
-    rmse_col = 'rmse_after' if 'rmse_after' in df else ('rmse' if 'rmse' in df else None)
-    if rmse_col:
-        axes[1].plot(x, df[rmse_col], 's-', color='#ef4444', lw=2.5, ms=6)
-        axes[1].set_title("RMSE (Lower is Better)", color='#e2e8f0')
-        axes[1].set_ylabel("RMSE", color='#94a3b8')
+        axes[1].text(0.5, 0.5, "rmse missing", ha='center', va='center', color='#64748b', transform=axes[1].transAxes)
+    _style_axes(axes[1], "RMSE (Lower is Better)", xlabel, "RMSE")
+
+    # Correlation
+    correlation_column = find_column('correlation_after', 'correlation')
+    if correlation_column:
+        draw(axes[2], correlation_column, '^-', color='#10b981', lw=2.5, ms=6)
     else:
-        axes[1].text(0.5, 0.5, "rmse missing", ha='center', va='center', color='#64748b')
-    axes[1].set_xlabel(xlabel, color='#94a3b8')
-    
-    # Plot Correlation
-    corr_col = 'correlation_after' if 'correlation_after' in df else ('correlation' if 'correlation' in df else None)
-    if corr_col:
-        axes[2].plot(x, df[corr_col], '^-', color='#10b981', lw=2.5, ms=6)
-        axes[2].set_title("Correlation (Higher is Better)", color='#e2e8f0')
-        axes[2].set_ylabel("Pearson Correlation", color='#94a3b8')
-    else:
-        axes[2].text(0.5, 0.5, "correlation missing", ha='center', va='center', color='#64748b')
-    axes[2].set_xlabel(xlabel, color='#94a3b8')
-    
-    plt.tight_layout()
+        axes[2].text(0.5, 0.5, "correlation missing", ha='center', va='center', color='#64748b', transform=axes[2].transAxes)
+    _style_axes(axes[2], "Correlation (Higher is Better)", xlabel, "Pearson Correlation")
+
+    fig.tight_layout()
     return fig
 
 
 def plot_filter_response(b: np.ndarray, a: np.ndarray, fs: float, fmax: Optional[float] = None, title: str = "Filter Response") -> object:
-    """Plot magnitude and phase response of a digital filter."""
+    """
+    Plot magnitude and phase response of a digital filter.
+
+    Parameters
+    ----------
+    b, a : np.ndarray
+        Numerator and denominator coefficients. For second-order sections use
+        `scipy.signal.sos2tf`.
+    fs : float
+        Sampling frequency in Hz.
+    fmax : Optional[float]
+        Highest frequency to show in Hz (default: the Nyquist frequency).
+    title : str
+        Title of the figure.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        The constructed figure object.
+    """
     plt = _check_matplotlib()
-    from scipy.signal import freqz
-    
-    w, h = freqz(b, a, worN=2000)
-    freq = w * fs / (2.0 * np.pi)
-    
-    if fmax is not None:
-        mask = freq <= fmax
-        freq = freq[mask]
-        h = h[mask]
-        
+
+    frequencies = np.linspace(0.0, min(fmax or 0.5 * fs, 0.5 * fs), 2000)
+    freq, h = sp_signal.freqz(b, a, worN=frequencies, fs=fs)
+
     fig, ax1 = plt.subplots(figsize=(10, 5))
-    fig.patch.set_facecolor('#0f172a')
-    ax1.set_facecolor('#111827')
-    ax1.tick_params(colors='#94a3b8')
-    
+    fig.patch.set_facecolor(_FIGURE_COLOR)
+    _style_axes(ax1, title, 'Frequency (Hz)', fontsize=13)
+
     # Magnitude
     color = '#3b82f6'
-    ax1.set_title(title, color='#e2e8f0', fontsize=13)
-    ax1.set_xlabel('Frequency (Hz)', color='#94a3b8')
     ax1.set_ylabel('Gain (dB)', color=color)
-    gain_db = 20 * np.log10(np.clip(np.abs(h), 1e-15, None))
+    gain = np.abs(h)
+    gain_db = 20 * np.log10(np.clip(gain, 1e-15, None))
     ax1.plot(freq, gain_db, color=color, lw=2.5)
     ax1.tick_params(axis='y', labelcolor=color)
-    ax1.grid(True, alpha=0.15, color='#e2e8f0')
-    
+    # Zeros of the response would stretch the axis to minus infinity
+    ax1.set_ylim(bottom=max(np.min(gain_db) - 3.0, np.max(gain_db) - 120.0))
+
     # Phase
-    ax2 = ax1.twinx()  
+    ax2 = ax1.twinx()
     color = '#ef4444'
     ax2.set_ylabel('Phase (radians)', color=color)
-    phase = np.unwrap(np.angle(h))
-    ax2.plot(freq, phase, color=color, lw=1.8, linestyle='--')
+    has_phase = gain > 1e-12 * np.max(gain)
+    ax2.plot(freq[has_phase], np.unwrap(np.angle(h[has_phase])), color=color, lw=1.8, linestyle='--')
     ax2.tick_params(axis='y', labelcolor=color)
-    
-    plt.tight_layout()
+
+    fig.tight_layout()
     return fig
+
+
+def _ecg_channel_labels(record: SignalRecord) -> List[str]:
+    """Lead names of an ECG record, as far as they are known."""
+    leads = ["I", "II", "III", "aVR", "aVL", "aVF", "V1", "V2", "V3", "V4", "V5", "V6"]
+    lead_type = str(record.signal_params.get('lead_type', '')).lower()
+    if record.n_channels == 12:
+        return leads
+    if record.n_channels == 3 and lead_type == 'vcg':
+        return ["X", "Y", "Z"]
+    if record.n_channels == 1 and lead_type == 'single':
+        return [str(record.signal_params.get('lead_name', 'ECG'))]
+    return [f"Channel {i}" for i in range(record.n_channels)]
 
 
 def plot_multi_lead_ecg(record: SignalRecord, lead_format: str = "12-lead") -> object:
     """
-    Renders the record clean and noisy data in a standardized clinical ECG layout.
-    
-    Layout maps:
-    - 3x4 + 1 layout:
-      Column 1: Lead I, Lead II, Lead III
-      Column 2: aVR, aVL, aVF
-      Column 3: V1, V2, V3
-      Column 4: V4, V5, V6
-      Bottom row (spanning full width): Lead II rhythm lead
-      
-    Background is rendered as a reddish-brown grid representing clinical paper:
-    - Small squares: 1 mm x 1 mm (0.04 s x 0.1 mV)
-    - Large squares: 5 mm x 5 mm (0.2 s x 0.5 mV)
+    Render clean and noisy ECG channels on an ECG paper grid.
+
+    The small squares are 0.04 s x 0.1 mV and the large ones 0.2 s x 0.5 mV, with the
+    proportions of a print with 25 mm/s and 10 mm/mV.
+
+    Parameters
+    ----------
+    record : SignalRecord
+        ECG record in mV.
+    lead_format : str
+        '12-lead' is the clinical layout for records with the 12 leads in the order
+        I, II, III, aVR, aVL, aVF, V1-V6:
+          Column 1: I, II, III; column 2: aVR, aVL, aVF; column 3: V1-V3; column 4: V4-V6;
+          bottom row: lead II as rhythm strip of up to 10 s.
+        The columns of records of at least 10 s show consecutive segments of 2.5 s, as on
+        a printed ECG; in shorter records all of them start at the beginning.
+        'stacked' draws up to 10 s of every channel in its own row. It is also used for
+        records without 12 channels: leads that are not in the record are never made up.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        The constructed figure object.
     """
     plt = _check_matplotlib()
-    
-    clean = record.clean
-    noisy = record.noisy
-    fs = record.fs
-    t = record.t
-    
-    # 12-lead ECG requires 12 signals
-    # If the simulation record does not contain 12 signals, we will mock them by applying
-    # different phase shifts and scaling to simulate leads, or plot channels that are available.
-    n_ch = 1 if clean.ndim == 1 else clean.shape[0]
-    
-    leads_labels = ["I", "II", "III", "aVR", "aVL", "aVF", "V1", "V2", "V3", "V4", "V5", "V6"]
-    
-    # Generate mock 12 lead signals if single-channel or 12-channel is not available
-    clean_leads = []
-    noisy_leads = []
-    
-    if n_ch >= 12:
-        for idx in range(12):
-            clean_leads.append(clean[idx])
-            noisy_leads.append(noisy[idx])
-    else:
-        # Mock projection from Lead I (Lead 0) using projection constants
-        base_clean = clean[0] if clean.ndim > 1 else clean
-        base_noisy = noisy[0] if noisy.ndim > 1 else noisy
-        
-        # Simple projection matrix for testing visual output
-        for idx in range(12):
-            # Phase shifts to create visual variance
-            shift = int(np.round(idx * 0.05 * fs))
-            rolled_clean = np.roll(base_clean, shift)
-            rolled_noisy = np.roll(base_noisy, shift)
-            
-            scale = 1.0 - 0.05 * (idx % 4)
-            if idx in [3, 4]:  # Augmented leads inverted
-                scale = -scale
-                
-            clean_leads.append(rolled_clean * scale)
-            noisy_leads.append(rolled_noisy * scale)
-            
-    fig = plt.figure(figsize=(15, 10))
-    fig.patch.set_facecolor('#ffffff') # standard paper is white
-    
-    # 3x4 + 1 grid: 4 rows total. 
-    # Row 0, 1, 2 have 4 columns
-    # Row 3 contains the rhythm strip spanning all 4 columns
     from matplotlib.gridspec import GridSpec
-    gs = GridSpec(4, 4, figure=fig, height_ratios=[1, 1, 1, 1.2])
-    
-    # Setup subplots
-    axes = []
-    for r in range(3):
-        for c in range(4):
-            axes.append(fig.add_subplot(gs[r, c]))
-    # Add rhythm strip
-    rhythm_ax = fig.add_subplot(gs[3, :])
-    axes.append(rhythm_ax)
-    
-    # ECG Grid Drawer Helper
-    def draw_ecg_grid(ax, t_max, v_min, v_max):
-        # Grid settings
-        # Paper speed 25 mm/s -> 1 s = 25 mm. Grid spacing = 1 mm -> 0.04 s.
-        # Amplitude 10 mm/mV -> 1 mV = 10 mm. Grid spacing = 1 mm -> 0.1 mV.
-        # Major grid: 5 mm -> 0.2 s, 0.5 mV.
-        
+
+    if lead_format not in ('12-lead', 'stacked'):
+        raise ValueError(f"lead_format must be '12-lead' or 'stacked', got '{lead_format}'.")
+
+    clean = np.atleast_2d(record.clean)
+    noisy = np.atleast_2d(record.noisy)
+    labels = _ecg_channel_labels(record)
+    t = record.t
+
+    # Common amplitude range in steps of large squares
+    shown = np.concatenate([clean[:, t < t[0] + 10.0], noisy[:, t < t[0] + 10.0]])
+    shown = shown[np.isfinite(shown)]
+    low, high = (np.min(shown), np.max(shown)) if shown.size else (0.0, 0.0)
+    v_min = min(-1.0, 0.5 * np.floor(low / 0.5))
+    v_max = max(1.0, 0.5 * np.ceil(high / 0.5))
+    has_paper_scale = v_max - v_min <= 20.0  # Otherwise a record without baseline removal or not in mV
+
+    def draw_strip(ax: Any, channel: int, start_s: float, length_s: float, label: str) -> None:
+        """One channel between two times on ECG paper."""
+        stop_s = start_s + length_s
         ax.set_facecolor('#ffebee') # Light peach/pink ECG paper
-        
-        t_minor = np.arange(0, t_max, 0.04)
-        t_major = np.arange(0, t_max, 0.2)
-        
-        v_minor = np.arange(v_min, v_max, 0.1)
-        v_major = np.arange(v_min, v_max, 0.5)
-        
-        # Draw minor lines
-        for x in t_minor:
-            ax.axvline(x, color='#ffcdd2', lw=0.4, zorder=0)
-        for y in v_minor:
-            ax.axhline(y, color='#ffcdd2', lw=0.4, zorder=0)
-            
-        # Draw major lines
-        for x in t_major:
-            ax.axvline(x, color='#ef9a9a', lw=0.9, zorder=0)
-        for y in v_major:
-            ax.axhline(y, color='#ef9a9a', lw=0.9, zorder=0)
-            
-        ax.set_xlim(0, t_max)
+        if has_paper_scale:
+            for time_step, voltage_step, color, width in ((0.04, 0.1, '#ffcdd2', 0.4), (0.2, 0.5, '#ef9a9a', 0.9)):
+                times = start_s + time_step * np.arange(np.floor(length_s / time_step + 1e-6) + 1)
+                voltages = v_min + voltage_step * np.arange(np.floor((v_max - v_min) / voltage_step + 1e-6) + 1)
+                ax.vlines(times, v_min, v_max, color=color, lw=width, zorder=0)
+                ax.hlines(voltages, start_s, stop_s, color=color, lw=width, zorder=0)
+            ax.set_aspect(0.4, anchor='W')  # 1 mV is as high as 0.4 s are wide
+
+        # Plot noisy in brown, clean in dark red
+        visible = (t >= start_s) & (t <= stop_s)
+        ax.plot(t[visible], noisy[channel, visible], color='#795548', lw=1.0, alpha=0.75, zorder=1, label='Noisy')
+        ax.plot(t[visible], clean[channel, visible], color='#b71c1c', lw=1.2, zorder=2, label='Clean')
+
+        ax.set_xlim(start_s, stop_s)
         ax.set_ylim(v_min, v_max)
         ax.tick_params(colors='#d32f2f', labelsize=8)
-        
-    t_span = min(2.5, t[-1])  # Standard clinical strip segment is 2.5 seconds
-    n_pts_span = int(np.round(t_span * fs))
-    
-    v_min, v_max = -2.0, 2.0
-    
-    # Plot first 12 leads
-    for idx in range(12):
-        ax = axes[idx]
-        draw_ecg_grid(ax, t_span, v_min, v_max)
-        
-        # Plot noisy in orange/brown, clean in black/dark-red
-        ax.plot(t[:n_pts_span], noisy_leads[idx][:n_pts_span], color='#795548', lw=1.0, alpha=0.75, zorder=1)
-        ax.plot(t[:n_pts_span], clean_leads[idx][:n_pts_span], color='#b71c1c', lw=1.2, zorder=2)
-        
-        ax.text(0.05, 1.6, leads_labels[idx], color='#b71c1c', weight='bold', fontsize=12, bbox=dict(facecolor='white', alpha=0.7, edgecolor='none'))
-        
-        # Standard calibration mark on column 0, row 0 (I)
-        if idx == 0:
-            # Mark: 0.2 s wide, 1.0 mV high
-            cal_t = np.array([0.05, 0.05, 0.15, 0.15, 0.25, 0.25])
-            cal_v = np.array([0.0, 1.0, 1.0, 0.0, 0.0, 0.0])
-            ax.plot(cal_t, cal_v - 1.0, color='#b71c1c', lw=2.0, zorder=3)
-            
-    # Plot rhythm lead (Lead II) over longer duration
-    rhythm_t_span = min(10.0, t[-1])
-    n_rhythm_pts = int(np.round(rhythm_t_span * fs))
-    
-    draw_ecg_grid(rhythm_ax, rhythm_t_span, v_min, v_max)
-    rhythm_ax.plot(t[:n_rhythm_pts], noisy_leads[1][:n_rhythm_pts], color='#795548', lw=1.0, alpha=0.75, zorder=1)
-    rhythm_ax.plot(t[:n_rhythm_pts], clean_leads[1][:n_rhythm_pts], color='#b71c1c', lw=1.3, zorder=2)
-    rhythm_ax.text(0.05, 1.5, "Rhythm Strip: II (Continuous)", color='#b71c1c', weight='bold', fontsize=11, bbox=dict(facecolor='white', alpha=0.7, edgecolor='none'))
-    
-    plt.suptitle("Standard Clinical 12-Lead ECG Report (25 mm/s, 10 mm/mV)", fontsize=16, color='#b71c1c', weight='bold')
-    plt.tight_layout(rect=[0, 0.03, 1, 0.95])
+        ax.text(
+            0.02, 0.95, label, transform=ax.transAxes, va='top', color='#b71c1c', weight='bold', fontsize=11,
+            bbox=dict(facecolor='white', alpha=0.7, edgecolor='none'), zorder=0.5
+        )
+
+    strip_s = min(10.0, record.duration_s)
+    strip_height_in = max(1.2, 0.55 * (v_max - v_min)) if has_paper_scale else 2.5
+    if lead_format == '12-lead' and record.n_channels == 12:
+        # 3x4 + 1 grid: 4 rows total. The last one is the rhythm strip.
+        fig = plt.figure(figsize=(15, 4 * strip_height_in + 1.8))
+        gs = GridSpec(4, 4, figure=fig)
+        segment_s = min(2.5, record.duration_s)
+        for lead, label in enumerate(labels):
+            column, row = divmod(lead, 3)
+            start_s = t[0] + (column * segment_s if record.duration_s >= 10.0 else 0.0)
+            draw_strip(fig.add_subplot(gs[row, column]), lead, start_s, segment_s, label)
+        rhythm_ax = fig.add_subplot(gs[3, :])
+        draw_strip(rhythm_ax, 1, t[0], strip_s, "II (rhythm strip)")
+        bottom_ax = rhythm_ax
+        title = "12-Lead ECG"
+    else:
+        fig = plt.figure(figsize=(15, record.n_channels * strip_height_in + 1.8))
+        gs = GridSpec(record.n_channels, 1, figure=fig)
+        for channel, label in enumerate(labels):
+            bottom_ax = fig.add_subplot(gs[channel, 0])
+            draw_strip(bottom_ax, channel, t[0], strip_s, label)
+        title = "ECG" if record.n_channels == 1 else f"{record.n_channels}-Channel ECG"
+
+    first_ax = fig.axes[0]
+    if has_paper_scale:
+        # Calibration pulse: 0.2 s wide, 1.0 mV high
+        first_ax.plot(
+            t[0] + np.array([0.04, 0.04, 0.24, 0.24]), v_min + 0.2 + np.array([0.0, 1.0, 1.0, 0.0]),
+            color='#b71c1c', lw=2.0, zorder=3
+        )
+        title += " (small squares: 0.04 s x 0.1 mV)"
+    bottom_ax.set_xlabel("Time (s)", color='#d32f2f')
+    first_ax.set_ylabel(f"Amplitude ({record.unit})", color='#d32f2f')
+
+    fig.patch.set_facecolor('#ffffff') # standard paper is white
+    fig.suptitle(title, fontsize=16, color='#b71c1c', weight='bold')
+    fig.legend(*first_ax.get_legend_handles_labels(), loc='upper right')
+    fig.tight_layout(rect=[0, 0, 1, 0.97])
     return fig
 
 
 def plot_eeg_spectrogram_and_bands(record: SignalRecord) -> object:
     """
-    Renders a joint panel showing raw EEG time-series, spectrogram density, and relative band power trends.
+    Renders a joint panel showing raw EEG time-series, spectrogram density, and relative band power.
+
+    The spectrogram and the band powers are those of the clean signal of the first channel.
     """
     plt = _check_matplotlib()
-    
-    eeg = record.clean[0] if record.clean.ndim > 1 else record.clean
-    noisy = record.noisy[0] if record.noisy.ndim > 1 else record.noisy
+    from matplotlib.gridspec import GridSpec
+
+    eeg = _get_channel(record.clean)
     fs = record.fs
-    t = record.t
-    
+
     fig = plt.figure(figsize=(14, 9))
-    fig.patch.set_facecolor('#0f172a')
-    
+    fig.patch.set_facecolor(_FIGURE_COLOR)
+
     # Layout:
     # Top panel: raw time series (clean vs noisy)
     # Bottom left: spectrogram
     # Bottom right: relative spectral band energy distribution
-    from matplotlib.gridspec import GridSpec
     gs = GridSpec(2, 2, figure=fig, height_ratios=[1, 1.2], width_ratios=[1.2, 0.8])
-    
     ax_time = fig.add_subplot(gs[0, :])
     ax_spec = fig.add_subplot(gs[1, 0])
     ax_bands = fig.add_subplot(gs[1, 1])
-    
+
     # Time domain
-    ax_time.set_facecolor('#111827')
-    ax_time.plot(t, noisy, color='#f59e0b', lw=1.0, alpha=0.6, label='Noisy EEG')
-    ax_time.plot(t, eeg, color='#3b82f6', lw=1.2, label='Clean EEG')
-    ax_time.set_title("EEG Time Series (Channel 1)", color='#e2e8f0', fontsize=12)
-    ax_time.set_xlabel("Time (s)", color='#94a3b8')
-    ax_time.set_ylabel("Amplitude (uV)", color='#94a3b8')
-    ax_time.tick_params(colors='#94a3b8')
-    ax_time.grid(True, alpha=0.1, color='#e2e8f0')
-    ax_time.legend(facecolor='#1e293b', edgecolor='none', labelcolor='#e2e8f0')
-    
-    # Spectrogram
-    # Using scipy spectrogram
-    nperseg = min(256, len(eeg))
-    noverlap = nperseg // 2
-    f, ts, Sxx = sp_signal.spectrogram(eeg - np.mean(eeg), fs=fs, nperseg=nperseg, noverlap=noverlap)
-    
+    ax_time.plot(record.t, _get_channel(record.noisy), color='#f59e0b', lw=1.0, alpha=0.6, label='Noisy EEG')
+    ax_time.plot(record.t, eeg, color='#3b82f6', lw=1.2, label='Clean EEG')
+    _style_axes(ax_time, "EEG Time Series (Channel 0)", "Time (s)", f"Amplitude ({record.unit})")
+    _add_legend(ax_time)
+
+    # Spectrogram with windows of 2 s, shorter for short records
+    nperseg = min(len(eeg), max(8, min(int(2 * fs), len(eeg) // 4)))
+    f, ts, Sxx = sp_signal.spectrogram(
+        eeg - np.mean(eeg), fs=fs, window='hann', nperseg=nperseg, noverlap=3 * nperseg // 4
+    )
+
     # Focus on standard EEG bands: 0.5 - 40 Hz
-    mask = f <= 40.0
-    f_masked = f[mask]
-    Sxx_masked = Sxx[mask, :]
-    
+    mask = (f >= 0.5) & (f <= 40.0)
+
     # Convert to log scale dB
-    Sxx_db = 10 * np.log10(np.clip(Sxx_masked, 1e-15, None))
-    
-    ax_spec.set_facecolor('#111827')
-    im = ax_spec.pcolormesh(ts, f_masked, Sxx_db, shading='gouraud', cmap='viridis')
-    ax_spec.set_title("Spectrogram Density (0.5 - 40 Hz)", color='#e2e8f0', fontsize=12)
-    ax_spec.set_xlabel("Time (s)", color='#94a3b8')
-    ax_spec.set_ylabel("Frequency (Hz)", color='#94a3b8')
-    ax_spec.tick_params(colors='#94a3b8')
-    
-    # Colorbar
-    cbar = fig.colorbar(im, ax=ax_spec, orientation='horizontal', pad=0.15)
-    cbar.ax.tick_params(colors='#94a3b8', labelsize=8)
-    cbar.set_label('Power Spectral Density (dB)', color='#94a3b8')
-    
+    floor = max(1e-10 * np.max(Sxx), np.finfo(float).tiny)
+    Sxx_db = 10 * np.log10(np.maximum(Sxx[mask, :], floor))
+
+    _style_axes(ax_spec, "Spectrogram Density (0.5 - 40 Hz)", "Time (s)", "Frequency (Hz)")
+    ax_spec.grid(False)
+    if np.any(mask):
+        im = ax_spec.pcolormesh(ts + record.t[0], f[mask], Sxx_db, shading='nearest', cmap='viridis')
+        cbar = fig.colorbar(im, ax=ax_spec, orientation='horizontal', pad=0.15)
+        cbar.ax.tick_params(colors=_LABEL_COLOR, labelsize=8)
+        cbar.set_label(f"Power Spectral Density (dB re 1 {record.unit}\u00b2/Hz)", color=_LABEL_COLOR)
+    else:
+        ax_spec.text(0.5, 0.5, "record too short", ha='center', va='center', color='#64748b', transform=ax_spec.transAxes)
+
     # Bands relative distribution
+    _, metrics = PhysiologicalValidator.validate_eeg(eeg, fs)
     bands = {
-        'Delta\n(0.5-4Hz)': (0.5, 4.0),
-        'Theta\n(4-8Hz)': (4.0, 8.0),
-        'Alpha\n(8-12Hz)': (8.0, 12.0),
-        'Beta\n(12-30Hz)': (12.0, 30.0),
-        'Gamma\n(30-50Hz)': (30.0, 50.0)
+        'Delta\n(0.5-4Hz)': 'rel_delta',
+        'Theta\n(4-8Hz)': 'rel_theta',
+        'Alpha\n(8-13Hz)': 'rel_alpha',
+        'Beta\n(13-30Hz)': 'rel_beta',
+        'Gamma\n(30-80Hz)': 'rel_gamma'
     }
-    
-    # Extract total PSD for band power bar plot
-    f_psd, psd = sp_signal.welch(eeg - np.mean(eeg), fs=fs, nperseg=min(512, len(eeg)))
-    total_power = 1e-15
-    powers = []
-    
-    for label, (fmin, fmax) in bands.items():
-        band_mask = (f_psd >= fmin) & (f_psd <= fmax)
-        if np.any(band_mask):
-            p = float(_trapz(psd[band_mask], f_psd[band_mask]))
-        else:
-            p = 0.0
-        powers.append(p)
-        total_power += p
-        
-    rel_powers = [p / total_power for p in powers]
-    
-    ax_bands.set_facecolor('#111827')
     colors = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6']
-    bars = ax_bands.bar(bands.keys(), rel_powers, color=colors, edgecolor='none', alpha=0.8)
-    ax_bands.set_title("Relative Spectral Band Energy", color='#e2e8f0', fontsize=12)
-    ax_bands.set_ylabel("Relative Power Ratio", color='#94a3b8')
-    ax_bands.tick_params(colors='#94a3b8', labelsize=9)
-    ax_bands.grid(True, axis='y', alpha=0.1, color='#e2e8f0')
-    
+    heights = [metrics.get(name, 0.0) for name in bands.values()]
+    bars = ax_bands.bar(list(bands), heights, color=colors, edgecolor='none', alpha=0.8)
+    _style_axes(ax_bands, "Relative Spectral Band Energy", ylabel="Relative Power Ratio")
+    ax_bands.tick_params(labelsize=9)
+    ax_bands.grid(False, axis='x')
+    ax_bands.set_ylim(0.0, 1.15 * max(max(heights), 0.05))
+
     # Add values on top of bars
     for bar in bars:
         height = bar.get_height()
         ax_bands.text(
-            bar.get_x() + bar.get_width()/2.0, height + 0.02,
-            f"{height*100:.1f}%", ha='center', va='bottom', color='#e2e8f0', fontsize=9
+            bar.get_x() + bar.get_width()/2.0, height,
+            f"{height*100:.1f}%", ha='center', va='bottom', color=_TEXT_COLOR, fontsize=9
         )
-        
-    plt.suptitle("EEG Multi-Domain Analysis Report", fontsize=15, color='#ffffff', weight='bold')
-    plt.tight_layout()
+
+    fig.suptitle("EEG Multi-Domain Analysis Report", fontsize=15, color='#ffffff', weight='bold')
+    fig.tight_layout()
     return fig
 
 
@@ -588,104 +589,83 @@ def plot_emg_fatigue_indicators(record: SignalRecord, window_size_s: float = 1.0
     """
     Plots the EMG activity profile and tracking indices showing shifts in Mean/Median frequencies
     as indicators of localized muscle fatigue.
+
+    Muscle fatigue is indicated if the median frequency of the clean signal decreases by at
+    least 8% over the record and the trend exceeds the scatter of the windows.
+
+    Parameters
+    ----------
+    record : SignalRecord
+        EMG record; the first channel is analyzed.
+    window_size_s : float
+        Length of the analysis windows in seconds, which overlap by 75%.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        The constructed figure object.
     """
     plt = _check_matplotlib()
-    
-    emg = record.clean[0] if record.clean.ndim > 1 else record.clean
+
+    emg = _get_channel(record.clean)
     fs = record.fs
-    t = record.t
-    
-    # Calculate rolling metrics
-    win_samples = int(np.round(window_size_s * fs))
-    step_samples = win_samples // 4  # 75% overlap
-    
     n_samples = len(emg)
-    times = []
-    mnf_profile = []
-    mdf_profile = []
-    rms_profile = []
-    
-    start = 0
-    while (start + win_samples) <= n_samples:
-        segment = emg[start:start+win_samples]
-        segment_centered = segment - np.mean(segment)
-        
-        # Time of segment center
-        times.append((start + win_samples//2) / fs)
-        
-        # RMS power
-        rms_profile.append(np.sqrt(np.mean(segment ** 2)))
-        
-        # PSD
-        f, psd = sp_signal.welch(segment_centered, fs=fs, nperseg=min(256, len(segment_centered)))
-        mask = (f >= 10.0) & (f <= 250.0)
-        f_m = f[mask]
-        psd_m = psd[mask]
-        
-        if len(psd_m) > 0:
-            mnf = np.sum(f_m * psd_m) / np.sum(psd_m)
-            
-            cum = np.cumsum(psd_m)
-            half = cum[-1] / 2.0
-            idx = np.where(cum >= half)[0][0]
-            mdf = f_m[idx]
-            
-            mnf_profile.append(mnf)
-            mdf_profile.append(mdf)
-        else:
-            mnf_profile.append(0.0)
-            mdf_profile.append(0.0)
-            
-        start += step_samples
-        
-    times_arr = np.array(times)
-    
+    if not window_size_s > 0.0:
+        raise ValueError(f"window_size_s must be positive, got {window_size_s}.")
+
+    # Calculate rolling metrics
+    win_samples = min(max(16, int(np.round(window_size_s * fs))), n_samples)
+    step_samples = max(1, win_samples // 4)  # 75% overlap
+    starts = np.arange(0, n_samples - win_samples + 1, step_samples)
+    segments = [emg[start:start + win_samples] for start in starts]
+    times = record.t[0] + (starts + win_samples / 2) / fs
+    rms_profile = [np.sqrt(np.mean(segment ** 2)) for segment in segments]
+    mnf_profile = np.array([compute_mean_frequency(segment, fs) for segment in segments])
+    mdf_profile = np.array([compute_median_frequency(segment, fs) for segment in segments])
+
     fig, axes = plt.subplots(3, 1, figsize=(12, 9), sharex=True)
-    fig.patch.set_facecolor('#0f172a')
-    
-    for ax in axes:
-        ax.set_facecolor('#111827')
-        ax.tick_params(colors='#94a3b8')
-        ax.grid(True, alpha=0.15, color='#e2e8f0')
-        
+    fig.patch.set_facecolor(_FIGURE_COLOR)
+
     # Panel 1: Raw EMG Envelope
-    axes[0].plot(t, emg, color='#94a3b8', lw=0.6, alpha=0.5, label='Raw EMG')
-    # Rolling RMS overlay
-    axes[0].plot(times_arr, rms_profile, color='#ef4444', lw=2.0, label='Rolling RMS Envelope')
-    axes[0].set_title("EMG Amplitude Profile & Envelope", color='#e2e8f0', fontsize=12)
-    axes[0].set_ylabel("Amplitude (mV)", color='#94a3b8')
-    axes[0].legend(facecolor='#1e293b', edgecolor='none', labelcolor='#e2e8f0')
-    
+    axes[0].plot(record.t, emg, color=_LABEL_COLOR, lw=0.6, alpha=0.5, label='Raw EMG')
+    axes[0].plot(times, rms_profile, color='#ef4444', lw=2.0, label='Rolling RMS Envelope')
+    _style_axes(axes[0], "EMG Amplitude Profile & Envelope", ylabel=f"Amplitude ({record.unit})")
+    _add_legend(axes[0])
+
+    def draw_trend(ax: Any, profile: np.ndarray, marker: str, name: str, color: str, trend_color: str) -> Any:
+        """Profile with its linear regression, which is returned."""
+        ax.plot(times, profile, marker, color=color, lw=1.8, ms=4, label=name)
+        if len(times) < 3:
+            return None
+        fit = linregress(times, profile)
+        ax.plot(
+            times, fit.slope * times + fit.intercept, '--', color=trend_color, lw=1.5,
+            label=f"Trend (Slope: {fit.slope:.3f} Hz/s)"
+        )
+        return fit
+
     # Panel 2: Mean Frequency Trend (MNF)
-    axes[1].plot(times_arr, mnf_profile, 'o-', color='#10b981', lw=1.8, ms=4, label='Mean Frequency')
-    # Linear fit to show trend slope
-    if len(times_arr) > 1:
-        slope, intercept = np.polyfit(times_arr, mnf_profile, 1)
-        axes[1].plot(times_arr, slope * times_arr + intercept, '--', color='#a7f3d0', lw=1.5, label=f"Trend (Slope: {slope:.3f} Hz/s)")
-    axes[1].set_title("Mean Frequency (MNF) Trend", color='#e2e8f0', fontsize=12)
-    axes[1].set_ylabel("MNF (Hz)", color='#94a3b8')
-    axes[1].legend(facecolor='#1e293b', edgecolor='none', labelcolor='#e2e8f0')
-    
+    draw_trend(axes[1], mnf_profile, 'o-', 'Mean Frequency', '#10b981', '#a7f3d0')
+    _style_axes(axes[1], "Mean Frequency (MNF) Trend", ylabel="MNF (Hz)")
+    _add_legend(axes[1])
+
     # Panel 3: Median Frequency Trend (MDF)
-    axes[2].plot(times_arr, mdf_profile, 's-', color='#8b5cf6', lw=1.8, ms=4, label='Median Frequency')
-    if len(times_arr) > 1:
-        slope, intercept = np.polyfit(times_arr, mdf_profile, 1)
-        axes[2].plot(times_arr, slope * times_arr + intercept, '--', color='#ddd6fe', lw=1.5, label=f"Trend (Slope: {slope:.3f} Hz/s)")
-    axes[2].set_title("Median Frequency (MDF) Fatigue Tracking", color='#e2e8f0', fontsize=12)
-    axes[2].set_ylabel("MDF (Hz)", color='#94a3b8')
-    axes[2].set_xlabel("Time (s)", color='#94a3b8')
-    axes[2].legend(facecolor='#1e293b', edgecolor='none', labelcolor='#e2e8f0')
-    
+    trend = draw_trend(axes[2], mdf_profile, 's-', 'Median Frequency', '#8b5cf6', '#ddd6fe')
+    _style_axes(axes[2], "Median Frequency (MDF) Fatigue Tracking", "Time (s)", "MDF (Hz)")
+    _add_legend(axes[2])
+
     # Analysis summary
     fatigue_text = "No Fatigue Indication"
-    if len(times_arr) > 1:
-        if slope < -0.2:
-            fatigue_text = "CRITICAL FATIGUE DETECTED (Significant downward shift)"
-        elif slope < 0.0:
-            fatigue_text = "MODERATE FATIGUE (Stable downward trend)"
-            
-    plt.suptitle(f"EMG Muscle Fatigue Characterization ({fatigue_text})", fontsize=14, color='#ffffff', weight='bold')
-    plt.tight_layout()
+    if trend is not None:
+        initial_mdf = trend.intercept + trend.slope * times[0]
+        change = trend.slope * (times[-1] - times[0]) / initial_mdf if initial_mdf > 0.0 else 0.0
+        # Neighbouring windows share 75% of their samples, which doubles the standard error
+        is_significant = abs(trend.slope) > 2.0 * (2.0 * trend.stderr)
+        if change <= -0.08 and is_significant:
+            fatigue_text = f"Fatigue Indicated: Median Frequency {100 * change:.0f}%"
+
+    fig.suptitle(f"EMG Muscle Fatigue Characterization ({fatigue_text})", fontsize=14, color='#ffffff', weight='bold')
+    fig.tight_layout()
     return fig
 
 
@@ -693,141 +673,114 @@ def plot_eda_decomposition(record: SignalRecord) -> object:
     """
     Renders raw EDA signal side-by-side with separated tonic (Skin Conductance Level)
     and phasic (Skin Conductance Response) components.
+
+    The components are estimated from the clean signal of the first channel: the tonic one
+    with a zero-phase low-pass filter at 0.05 Hz, the phasic one as the difference.
     """
     plt = _check_matplotlib()
-    
-    eda = record.clean[0] if record.clean.ndim > 1 else record.clean
+
+    eda = _get_channel(record.clean)
     t = record.t
-    
-    # Reconstruct components from metadata if available, otherwise apply basic filters
-    # Tonic (low pass filter below 0.05 Hz)
-    # Phasic (high pass filter or subtracted tonic)
-    fs = record.fs
-    nyq = 0.5 * fs
-    
-    b_tonic, a_tonic = sp_signal.butter(2, 0.05 / nyq, btype='lowpass')
-    tonic = sp_signal.filtfilt(b_tonic, a_tonic, eda)
+
+    cutoff = min(0.05 / (0.5 * record.fs), 0.95)
+    tonic = zero_phase_sosfilt(sp_signal.butter(2, cutoff, btype='lowpass', output='sos'), eda)
     phasic = eda - tonic
-    
+
     fig, axes = plt.subplots(3, 1, figsize=(12, 8), sharex=True)
-    fig.patch.set_facecolor('#0f172a')
-    
-    for ax in axes:
-        ax.set_facecolor('#111827')
-        ax.tick_params(colors='#94a3b8')
-        ax.grid(True, alpha=0.15, color='#e2e8f0')
-        
+    fig.patch.set_facecolor(_FIGURE_COLOR)
+
     # Panel 1: Raw EDA
     axes[0].plot(t, eda, color='#8b5cf6', lw=1.8, label='Raw EDA')
     axes[0].plot(t, tonic, '--', color='#10b981', lw=1.2, label='Decomposed Tonic Baseline')
-    axes[0].set_title("Electrodermal Activity (EDA)", color='#e2e8f0', fontsize=12)
-    axes[0].set_ylabel("Conductance (uS)", color='#94a3b8')
-    axes[0].legend(facecolor='#1e293b', edgecolor='none', labelcolor='#e2e8f0')
-    
+    _style_axes(axes[0], "Electrodermal Activity (EDA)", ylabel=f"Conductance ({record.unit})")
+    _add_legend(axes[0])
+
     # Panel 2: Decomposed Tonic Component (SCL)
     axes[1].plot(t, tonic, color='#10b981', lw=2.0)
-    axes[1].set_title("Skin Conductance Level (Tonic SCL)", color='#e2e8f0', fontsize=12)
-    axes[1].set_ylabel("Tonic (uS)", color='#94a3b8')
-    
+    _style_axes(axes[1], "Skin Conductance Level (Tonic SCL)", ylabel=f"Tonic ({record.unit})")
+
     # Panel 3: Decomposed Phasic Component (SCR)
     axes[2].plot(t, phasic, color='#f59e0b', lw=1.5)
-    axes[2].set_title("Skin Conductance Response (Phasic SCR Peaks)", color='#e2e8f0', fontsize=12)
-    axes[2].set_ylabel("Phasic (uS)", color='#94a3b8')
-    axes[2].set_xlabel("Time (s)", color='#94a3b8')
-    
-    plt.suptitle("EDA Signal Decomposition Report", fontsize=14, color='#ffffff', weight='bold')
-    plt.tight_layout()
+    _style_axes(axes[2], "Skin Conductance Response (Phasic SCR Peaks)", "Time (s)", f"Phasic ({record.unit})")
+
+    fig.suptitle("EDA Signal Decomposition Report", fontsize=14, color='#ffffff', weight='bold')
+    fig.tight_layout()
     return fig
 
 
-def generate_interactive_html_dashboard(record: SignalRecord, path: str) -> None:
-    """
-    Generates a premium standalone interactive HTML dashboard.
-    
-    Embeds the entire signal data series and renders interactive zoomable vector
-    charts using HTML5 canvas/SVG and native JavaScript with drag controls.
-    """
-    clean_data = record.clean
-    noisy_data = record.noisy
-    
-    n_ch = 1 if clean_data.ndim == 1 else clean_data.shape[0]
-    
-    # Serialize arrays to lists to embed in JS
-    js_data = {
-        't': record.t.tolist(),
-        'clean': clean_data.tolist() if clean_data.ndim == 1 else [clean_data[c].tolist() for c in range(n_ch)],
-        'noisy': noisy_data.tolist() if noisy_data.ndim == 1 else [noisy_data[c].tolist() for c in range(n_ch)],
-        'noise_components': {k: (v.tolist() if v.ndim == 1 else [v[c].tolist() for c in range(n_ch)]) for k, v in record.noise_components.items()}
-    }
-    
-    html_template = f"""<!DOCTYPE html>
-<html>
+_DASHBOARD_TEMPLATE = """<!DOCTYPE html>
+<html lang="en">
 <head>
     <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>BioSignal Simulator Interactive Dashboard</title>
     <style>
-        body {{
-            font-family: 'Outfit', 'Inter', -apple-system, sans-serif;
+        body {
+            font-family: 'Outfit', 'Inter', -apple-system, 'Segoe UI', sans-serif;
             background-color: #0b0f19;
             color: #e2e8f0;
             margin: 0;
             padding: 20px;
-        }}
-        .header {{
+        }
+        .header {
             display: flex;
             justify-content: space-between;
             align-items: center;
             border-bottom: 1px solid rgba(255, 255, 255, 0.08);
             padding-bottom: 15px;
             margin-bottom: 20px;
-        }}
-        h1 {{
+        }
+        h1 {
             margin: 0;
             font-size: 24px;
             color: #ffffff;
-        }}
-        .info-panel {{
+        }
+        .muted {
+            font-size: 12px;
+            color: #94a3b8;
+        }
+        .info-panel {
             display: grid;
-            grid-template-columns: repeat(4, 1fr);
+            grid-template-columns: repeat(5, 1fr);
             gap: 15px;
             margin-bottom: 20px;
-        }}
-        .info-card {{
+        }
+        .info-card {
             background: rgba(30, 41, 59, 0.5);
             border: 1px solid rgba(255, 255, 255, 0.05);
             border-radius: 12px;
             padding: 15px;
-            backdrop-filter: blur(8px);
-        }}
-        .info-card span {{
+        }
+        .info-card span {
             display: block;
             font-size: 11px;
-            color: #64748b;
+            color: #94a3b8;
             text-transform: uppercase;
             margin-bottom: 4px;
-        }}
-        .info-card strong {{
+        }
+        .info-card strong {
             font-size: 18px;
             color: #cbd5e1;
-        }}
-        .main-layout {{
+        }
+        .main-layout {
             display: grid;
-            grid-template-columns: 3fr 1fr;
+            grid-template-columns: minmax(0, 3fr) minmax(0, 1fr);
             gap: 20px;
-        }}
-        .chart-container {{
+        }
+        .chart-container {
             background: rgba(15, 23, 42, 0.8);
             border: 1px solid rgba(255, 255, 255, 0.08);
             border-radius: 16px;
             padding: 20px;
             box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
-        }}
-        .chart-controls {{
+        }
+        .chart-controls {
             display: flex;
             gap: 10px;
+            align-items: center;
             margin-bottom: 15px;
-        }}
-        button {{
+        }
+        button, select {
             background-color: #3b82f6;
             color: white;
             border: none;
@@ -835,523 +788,507 @@ def generate_interactive_html_dashboard(record: SignalRecord, path: str) -> None
             border-radius: 8px;
             cursor: pointer;
             font-weight: 500;
-            transition: all 0.2s;
-        }}
-        button:hover {{
+        }
+        button:hover {
             background-color: #2563eb;
-        }}
-        button.secondary {{
-            background-color: rgba(255, 255, 255, 0.08);
+        }
+        button.secondary, select {
+            background-color: #1e293b;
             color: #e2e8f0;
-        }}
-        button.secondary:hover {{
-            background-color: rgba(255, 255, 255, 0.15);
-        }}
-        canvas {{
+        }
+        button.secondary:hover {
+            background-color: #334155;
+        }
+        #coordinates {
+            margin-left: auto;
+        }
+        canvas {
+            display: block;
             background-color: #070a13;
-            border: 1px solid rgba(255, 255, 255, 0.03);
             border-radius: 8px;
             width: 100%;
             height: 450px;
             cursor: crosshair;
-        }}
-        .sidebar {{
+            touch-action: none;
+        }
+        .sidebar {
             display: flex;
             flex-direction: column;
             gap: 20px;
-        }}
-        .control-box {{
+        }
+        .control-box {
             background: rgba(30, 41, 59, 0.3);
             border: 1px solid rgba(255, 255, 255, 0.05);
             border-radius: 12px;
             padding: 20px;
-        }}
-        .control-box h3 {{
+        }
+        .control-box h3 {
             margin-top: 0;
             margin-bottom: 15px;
             font-size: 15px;
             border-bottom: 1px solid rgba(255, 255, 255, 0.05);
             padding-bottom: 8px;
             color: #818cf8;
-        }}
-        .checkbox-group {{
+        }
+        .checkbox-group {
             display: flex;
             flex-direction: column;
             gap: 12px;
-        }}
-        .checkbox-item {{
+        }
+        .checkbox-item {
             display: flex;
             align-items: center;
             gap: 10px;
             cursor: pointer;
-        }}
-        .checkbox-item input {{
-            cursor: pointer;
-        }}
-        .color-dot {{
+            overflow-wrap: anywhere;
+        }
+        .color-dot {
+            flex: none;
             width: 10px;
             height: 10px;
             border-radius: 50%;
-            display: inline-block;
-        }}
-        .instructions {{
-            font-size: 12px;
-            color: #64748b;
+        }
+        .instructions {
             line-height: 1.5;
-        }}
-        .instructions ul {{
+        }
+        .instructions ul {
             padding-left: 15px;
             margin: 5px 0 0 0;
-        }}
+        }
     </style>
 </head>
 <body>
     <div class="header">
         <div>
             <h1>BioSignal Waveform Simulator Dashboard</h1>
-            <p style="margin: 5px 0 0 0; font-size: 13px; color: #64748b;">Interactive High-Fidelity Signal Diagnostic System</p>
+            <p class="muted" style="margin: 5px 0 0 0;">Interactive view of a signal record</p>
         </div>
-        <div>
-            <span style="font-size: 12px; color: #475569;">Generated on: {datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}</span>
-        </div>
+        <span class="muted">Generated on: __GENERATED__</span>
     </div>
-    
+
     <div class="info-panel">
         <div class="info-card">
             <span>Signal Type</span>
-            <strong>{record.signal_type.upper()}</strong>
+            <strong>__SIGNAL_TYPE__</strong>
         </div>
         <div class="info-card">
             <span>Sampling Frequency</span>
-            <strong>{record.fs:.1f} Hz</strong>
+            <strong>__SAMPLING_RATE__</strong>
         </div>
         <div class="info-card">
             <span>Duration</span>
-            <strong>{record.t[-1]:.2f} seconds</strong>
+            <strong>__DURATION__</strong>
+        </div>
+        <div class="info-card">
+            <span>Channels</span>
+            <strong>__N_CHANNELS__</strong>
         </div>
         <div class="info-card">
             <span>SNR Level</span>
-            <strong>{f"{record.snr_db:.1f} dB" if record.snr_db is not None else "No Noise Added"}</strong>
+            <strong>__SNR__</strong>
         </div>
     </div>
-    
+
     <div class="main-layout">
         <div class="chart-container">
             <div class="chart-controls">
-                <button id="btn-zoom-fit">Fit Screen</button>
+                <button id="btn-zoom-fit">Fit Amplitude</button>
                 <button id="btn-reset" class="secondary">Reset View</button>
-                <span id="coordinates" style="margin-left: auto; align-self: center; font-size: 12px; color: #64748b;">Coords: --</span>
+                <select id="channel-select" aria-label="Channel"></select>
+                <span id="coordinates" class="muted">Coords: --</span>
             </div>
-            
             <canvas id="chart-canvas"></canvas>
         </div>
-        
+
         <div class="sidebar">
             <div class="control-box">
-                <h3>Visible Channels</h3>
-                <div class="checkbox-group" id="channels-toggle">
-                    <label class="checkbox-item">
-                        <input type="checkbox" id="chk-clean" checked>
-                        <span class="color-dot" style="background-color: #10b981;"></span>
-                        Clean Signal
-                    </label>
-                    <label class="checkbox-item">
-                        <input type="checkbox" id="chk-noisy" checked>
-                        <span class="color-dot" style="background-color: #f59e0b;"></span>
-                        Noisy Signal
-                    </label>
-                    <!-- Noise components will be injected dynamically in JavaScript -->
-                </div>
+                <h3>Visible Signals</h3>
+                <div class="checkbox-group" id="traces-toggle"></div>
             </div>
-            
+
             <div class="control-box">
                 <h3>Interactivity Guides</h3>
-                <div class="instructions">
+                <div class="instructions muted">
                     <ul>
-                        <li><strong>Zoom</strong>: Click and drag horizontally/vertically over the canvas to zoom in on a region.</li>
-                        <li><strong>Pan</strong>: Hold the <code>Shift</code> key while dragging to pan horizontally.</li>
-                        <li><strong>Reset</strong>: Double click anywhere on the chart, or click <em>Fit Screen</em> above to restore original zoom levels.</li>
-                        <li><strong>Toggle</strong>: Use the sidebar checkboxes to show or hide signal waveforms and subcomponents.</li>
+                        <li><strong>Zoom</strong>: Click and drag over the canvas to zoom in on a region.</li>
+                        <li><strong>Pan</strong>: Hold the <code>Shift</code> key while dragging.</li>
+                        <li><strong>Fit</strong>: <em>Fit Amplitude</em> scales the vertical axis to the visible part of the signals.</li>
+                        <li><strong>Reset</strong>: Double click on the chart, or click <em>Reset View</em>, to show the whole record.</li>
+                        <li><strong>Toggle</strong>: Use the checkboxes to show or hide signals and noise components.</li>
                     </ul>
                 </div>
             </div>
         </div>
     </div>
-    
+
     <script>
-        // Inject data
-        const signalData = {json.dumps(js_data)};
-        const fs = {record.fs};
-        const nChannels = {n_ch};
-        
-        // Setup Canvas variables
+        // Record: every trace holds one array of samples per channel, null marks missing samples
+        const traces = __TRACES__;
+        const channelNames = __CHANNEL_NAMES__;
+        const fs = __FS__;
+        const startTime = __START_TIME__;
+        const unit = __UNIT__;
+        const sampleCount = traces[0].channels[0].length;
+        const endTime = startTime + Math.max(sampleCount - 1, 1) / fs;
+
         const canvas = document.getElementById('chart-canvas');
         const ctx = canvas.getContext('2d');
-        
-        let visibleComponents = {{
-            clean: true,
-            noisy: true
-        }};
-        
-        // Setup dynamic toggles for noise components
-        const toggleContainer = document.getElementById('channels-toggle');
-        const colors = ['#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#f43f5e', '#10b981'];
-        let colorIdx = 0;
-        
-        const componentColors = {{
-            clean: '#10b981',
-            noisy: '#f59e0b'
-        }};
-        
-        for (const name in signalData.noise_components) {{
-            visibleComponents[name] = false; // default hidden to avoid clutter
-            const col = colors[colorIdx % colors.length];
-            colorIdx++;
-            componentColors[name] = col;
-            
-            const label = document.createElement('label');
-            label.className = 'checkbox-item';
-            label.innerHTML = `
-                <input type="checkbox" id="chk-${{name}}">
-                <span class="color-dot" style="background-color: ${{col}};"></span>
-                Noise: ${{name}}
-            `;
-            toggleContainer.appendChild(label);
-            
-            document.getElementById(`chk-${{name}}`).addEventListener('change', (e) => {{
-                visibleComponents[name] = e.target.checked;
-                draw();
-            }});
-        }}
-        
-        document.getElementById('chk-clean').addEventListener('change', (e) => {{
-            visibleComponents.clean = e.target.checked;
-            draw();
-        }});
-        document.getElementById('chk-noisy').addEventListener('change', (e) => {{
-            visibleComponents.noisy = e.target.checked;
-            draw();
-        }});
-        
-        // Chart limits
-        const totalSamples = signalData.t.length;
-        let xMin = signalData.t[0];
-        let xMax = signalData.t[totalSamples - 1];
-        
-        let yMin = -1.5;
-        let yMax = 1.5;
-        
-        // Reset limits to automatically encompass signals
-        function fitLimits() {{
-            xMin = signalData.t[0];
-            xMax = signalData.t[totalSamples - 1];
-            
-            let minVal = Infinity;
-            let maxVal = -Infinity;
-            
-            for (let i = 0; i < totalSamples; i++) {{
-                if (visibleComponents.clean) {{
-                    const val = nChannels > 1 ? signalData.clean[0][i] : signalData.clean[i];
-                    if (val < minVal) minVal = val;
-                    if (val > maxVal) maxVal = val;
-                }}
-                if (visibleComponents.noisy) {{
-                    const val = nChannels > 1 ? signalData.noisy[0][i] : signalData.noisy[i];
-                    if (val < minVal) minVal = val;
-                    if (val > maxVal) maxVal = val;
-                }}
-                for (const name in signalData.noise_components) {{
-                    if (visibleComponents[name]) {{
-                        const val = nChannels > 1 ? signalData.noise_components[name][0][i] : signalData.noise_components[name][i];
-                        if (val < minVal) minVal = val;
-                        if (val > maxVal) maxVal = val;
-                    }}
-                }}
-            }}
-            
-            if (minVal === Infinity) {{
-                yMin = -1.0;
-                yMax = 1.0;
-            }} else {{
-                const pad = (maxVal - minVal) * 0.1 || 0.5;
-                yMin = minVal - pad;
-                yMax = maxVal + pad;
-            }}
-        }}
-        
+        const coordinates = document.getElementById('coordinates');
+        const margin = {left: 70, right: 20, top: 25, bottom: 40};
+
+        let channel = 0;
+        let width = 0;   // Size of the chart in CSS pixels; the canvas has devicePixelRatio times more
+        let height = 0;
+        const view = {x0: startTime, x1: endTime, y0: -1, y1: 1};
+
         // Coordinate conversion
-        function toScreenX(x) {{
-            const margin = 60;
-            const w = canvas.width - margin - 20;
-            return margin + ((x - xMin) / (xMax - xMin)) * w;
-        }}
-        
-        function toScreenY(y) {{
-            const margin = 40;
-            const h = canvas.height - margin - 40;
-            return margin + (1.0 - (y - yMin) / (yMax - yMin)) * h;
-        }}
-        
-        function toDataX(sx) {{
-            const margin = 60;
-            const w = canvas.width - margin - 20;
-            return xMin + ((sx - margin) / w) * (xMax - xMin);
-        }}
-        
-        function toDataY(sy) {{
-            const margin = 40;
-            const h = canvas.height - margin - 40;
-            return yMin + (1.0 - (sy - margin) / h) * (yMax - yMin);
-        }}
-        
-        // Handle resizing
-        function resizeCanvas() {{
-            const dpr = window.devicePixelRatio || 1;
-            const rect = canvas.getBoundingClientRect();
-            canvas.width = rect.width * dpr;
-            canvas.height = rect.height * dpr;
-            ctx.scale(dpr, dpr);
-            // Redraw
+        function plotArea() {
+            return {left: margin.left, right: width - margin.right, top: margin.top, bottom: height - margin.bottom};
+        }
+        function toScreenX(x) {
+            const area = plotArea();
+            return area.left + (x - view.x0) / (view.x1 - view.x0) * (area.right - area.left);
+        }
+        function toScreenY(y) {
+            const area = plotArea();
+            return area.bottom - (y - view.y0) / (view.y1 - view.y0) * (area.bottom - area.top);
+        }
+        function toDataX(sx) {
+            const area = plotArea();
+            return view.x0 + (sx - area.left) / (area.right - area.left) * (view.x1 - view.x0);
+        }
+        function toDataY(sy) {
+            const area = plotArea();
+            return view.y0 + (area.bottom - sy) / (area.bottom - area.top) * (view.y1 - view.y0);
+        }
+
+        // First and last sample in the visible time range, with one more on each side
+        function visibleSamples() {
+            const first = Math.max(0, Math.floor((view.x0 - startTime) * fs));
+            const last = Math.min(sampleCount - 1, Math.ceil((view.x1 - startTime) * fs));
+            return [first, last];
+        }
+
+        // Scale the vertical axis to the visible part of the signals
+        function fitAmplitude() {
+            const [first, last] = visibleSamples();
+            let low = Infinity;
+            let high = -Infinity;
+            for (const trace of traces) {
+                if (!trace.visible) continue;
+                const samples = trace.channels[channel];
+                for (let i = first; i <= last; i++) {
+                    if (samples[i] === null) continue;
+                    if (samples[i] < low) low = samples[i];
+                    if (samples[i] > high) high = samples[i];
+                }
+            }
+            if (low > high) {
+                low = -1;
+                high = 1;
+            }
+            const pad = (high - low) * 0.1 || Math.abs(high) * 0.1 || 1;
+            view.y0 = low - pad;
+            view.y1 = high + pad;
+        }
+
+        function resetView() {
+            view.x0 = startTime;
+            view.x1 = endTime;
+            fitAmplitude();
+        }
+
+        function resizeCanvas() {
+            const ratio = window.devicePixelRatio || 1;
+            width = canvas.clientWidth;
+            height = canvas.clientHeight;
+            canvas.width = Math.round(width * ratio);
+            canvas.height = Math.round(height * ratio);
+            ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
             draw();
-        }}
-        
-        window.addEventListener('resize', resizeCanvas);
-        
-        // Draw chart
-        function draw() {{
-            // Clear
-            ctx.clearRect(0, 0, canvas.width, canvas.height);
-            
-            const w = canvas.width / (window.devicePixelRatio || 1);
-            const h = canvas.height / (window.devicePixelRatio || 1);
-            
-            const chartLeft = 60;
-            const chartRight = w - 20;
-            const chartTop = 40;
-            const chartBottom = h - 40;
-            
-            // Draw plot background grid
-            ctx.strokeStyle = 'rgba(255, 255, 255, 0.04)';
+        }
+
+        // Tick values at multiples of 1, 2 or 5 times a power of ten
+        function ticks(low, high, count) {
+            const rough = (high - low) / count;
+            const power = Math.pow(10, Math.floor(Math.log10(rough)));
+            const step = power * [1, 2, 5, 10].find((factor) => factor * power >= rough);
+            const decimals = Math.max(0, -Math.floor(Math.log10(step) + 1e-9));
+            const values = [];
+            for (let i = Math.ceil(low / step); i * step <= high + 1e-9 * step; i++) {
+                values.push({value: i * step, label: decimals > 6 ? (i * step).toExponential(1) : (i * step).toFixed(decimals)});
+            }
+            return values;
+        }
+
+        function drawGrid(area) {
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.07)';
+            ctx.fillStyle = '#94a3b8';
             ctx.lineWidth = 1;
-            
-            // Vertical grid lines
-            const xStep = (xMax - xMin) / 10;
-            for (let i = 0; i <= 10; i++) {{
-                const xVal = xMin + i * xStep;
-                const sx = toScreenX(xVal);
-                if (sx >= chartLeft && sx <= chartRight) {{
-                    ctx.beginPath();
-                    ctx.moveTo(sx, chartTop);
-                    ctx.lineTo(sx, chartBottom);
-                    ctx.stroke();
-                    
-                    // Draw axis text
-                    ctx.fillStyle = '#64748b';
-                    ctx.font = '10px sans-serif';
-                    ctx.textAlign = 'center';
-                    ctx.fillText(xVal.toFixed(2) + 's', sx, chartBottom + 18);
-                }}
-            }}
-            
-            // Horizontal grid lines
-            const yStep = (yMax - yMin) / 8;
-            for (let i = 0; i <= 8; i++) {{
-                const yVal = yMin + i * yStep;
-                const sy = toScreenY(yVal);
-                if (sy >= chartTop && sy <= chartBottom) {{
-                    ctx.beginPath();
-                    ctx.moveTo(chartLeft, sy);
-                    ctx.lineTo(chartRight, sy);
-                    ctx.stroke();
-                    
-                    // Axis label
-                    ctx.fillStyle = '#64748b';
-                    ctx.font = '10px sans-serif';
-                    ctx.textAlign = 'right';
-                    ctx.fillText(yVal.toFixed(2), chartLeft - 8, sy + 3);
-                }}
-            }}
-            
-            // Draw signal traces
-            function drawTrace(points, color, width) {{
-                ctx.strokeStyle = color;
-                ctx.lineWidth = width;
-                ctx.lineJoin = 'round';
-                ctx.lineCap = 'round';
+            ctx.font = '11px sans-serif';
+            ctx.textAlign = 'center';
+            for (const tick of ticks(view.x0, view.x1, 10)) {
+                const sx = toScreenX(tick.value);
                 ctx.beginPath();
-                
-                let active = false;
-                
-                // Optimized stride plotting for long files
-                const pixelWidth = xMax - xMin;
-                const stride = Math.max(1, Math.floor(totalSamples / (w * 2)));
-                
-                for (let i = 0; i < totalSamples; i += stride) {{
-                    const tx = signalData.t[i];
-                    if (tx < xMin || tx > xMax) continue;
-                    
-                    const val = points[i];
-                    const sx = toScreenX(tx);
-                    const sy = toScreenY(val);
-                    
-                    if (!active) {{
-                        ctx.moveTo(sx, sy);
-                        active = true;
-                    }} else {{
-                        ctx.lineTo(sx, sy);
-                    }}
-                }}
+                ctx.moveTo(sx, area.top);
+                ctx.lineTo(sx, area.bottom);
                 ctx.stroke();
-            }}
-            
-            if (visibleComponents.noisy) {{
-                const raw = nChannels > 1 ? signalData.noisy[0] : signalData.noisy;
-                drawTrace(raw, componentColors.noisy, 1.5);
-            }}
-            if (visibleComponents.clean) {{
-                const raw = nChannels > 1 ? signalData.clean[0] : signalData.clean;
-                drawTrace(raw, componentColors.clean, 1.8);
-            }}
-            for (const name in signalData.noise_components) {{
-                if (visibleComponents[name]) {{
-                    const raw = nChannels > 1 ? signalData.noise_components[name][0] : signalData.noise_components[name];
-                    drawTrace(raw, componentColors[name], 1.0);
-                }}
-            }}
-            
-            // Border box
-            ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
-            ctx.lineWidth = 1.5;
-            ctx.strokeRect(chartLeft, chartTop, chartRight - chartLeft, chartBottom - chartTop);
-            
-            // Draw zoom selection box if dragging
-            if (isDragging && !isPanning && dragStartScreenX !== null && dragCurrentScreenX !== null) {{
+                ctx.fillText(tick.label, sx, area.bottom + 16);
+            }
+            ctx.fillText('Time (s)', (area.left + area.right) / 2, area.bottom + 33);
+            ctx.textAlign = 'right';
+            for (const tick of ticks(view.y0, view.y1, 8)) {
+                const sy = toScreenY(tick.value);
+                ctx.beginPath();
+                ctx.moveTo(area.left, sy);
+                ctx.lineTo(area.right, sy);
+                ctx.stroke();
+                ctx.fillText(tick.label, area.left - 8, sy + 4);
+            }
+            ctx.textAlign = 'left';
+            ctx.fillText('Amplitude (' + unit + ')', area.left, area.top - 9);
+        }
+
+        // If there are more samples than pixels, the extremes of each group of samples are
+        // drawn, so narrow peaks stay visible at every zoom level
+        function drawTrace(trace, area) {
+            const samples = trace.channels[channel];
+            const [first, last] = visibleSamples();
+            const group = Math.max(1, Math.floor((last - first + 1) / (2 * (area.right - area.left))));
+            ctx.strokeStyle = trace.color;
+            ctx.lineWidth = trace.width;
+            ctx.lineJoin = 'round';
+            ctx.beginPath();
+            let isConnected = false;
+            for (let start = first; start <= last; start += group) {
+                let lowest = -1;
+                let highest = -1;
+                for (let i = start; i < start + group && i <= last; i++) {
+                    if (samples[i] === null) continue;
+                    if (lowest < 0 || samples[i] < samples[lowest]) lowest = i;
+                    if (highest < 0 || samples[i] > samples[highest]) highest = i;
+                }
+                if (lowest < 0) {
+                    isConnected = false;  // Missing samples leave a gap
+                    continue;
+                }
+                const points = lowest === highest ? [lowest] : [Math.min(lowest, highest), Math.max(lowest, highest)];
+                for (const i of points) {
+                    const sx = toScreenX(startTime + i / fs);
+                    const sy = toScreenY(samples[i]);
+                    if (isConnected) ctx.lineTo(sx, sy);
+                    else ctx.moveTo(sx, sy);
+                    isConnected = true;
+                }
+            }
+            ctx.stroke();
+        }
+
+        let drag = null;  // {sx, sy, x, y, isPanning, currentX, currentY} while a button is pressed
+
+        function draw() {
+            const area = plotArea();
+            ctx.clearRect(0, 0, width, height);
+            drawGrid(area);
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(area.left, area.top, area.right - area.left, area.bottom - area.top);
+            ctx.clip();
+            for (const trace of traces) {
+                if (trace.visible) drawTrace(trace, area);
+            }
+            if (drag && !drag.isPanning) {
+                const box = [
+                    Math.min(drag.sx, drag.currentX), Math.min(drag.sy, drag.currentY),
+                    Math.abs(drag.sx - drag.currentX), Math.abs(drag.sy - drag.currentY)
+                ];
                 ctx.fillStyle = 'rgba(59, 130, 246, 0.15)';
                 ctx.strokeStyle = '#3b82f6';
                 ctx.lineWidth = 1;
-                const x = Math.min(dragStartScreenX, dragCurrentScreenX);
-                const width = Math.abs(dragStartScreenX - dragCurrentScreenX);
-                const y = Math.min(dragStartScreenY, dragCurrentScreenY);
-                const height = Math.abs(dragStartScreenY - dragCurrentScreenY);
-                ctx.fillRect(x, y, width, height);
-                ctx.strokeRect(x, y, width, height);
-            }}
-        }}
-        
-        // Mouse/Touch Interaction Controls
-        let isDragging = false;
-        let isPanning = false;
-        let dragStartScreenX = null;
-        let dragStartScreenY = null;
-        let dragCurrentScreenX = null;
-        let dragCurrentScreenY = null;
-        
-        let dragStartDataX = null;
-        let dragStartDataY = null;
-        
-        canvas.addEventListener('mousedown', (e) => {{
-            const rect = canvas.getBoundingClientRect();
-            const sx = e.clientX - rect.left;
-            const sy = e.clientY - rect.top;
-            
-            const chartLeft = 60;
-            const w = canvas.width / (window.devicePixelRatio || 1);
-            const chartRight = w - 20;
-            
-            if (sx < chartLeft || sx > chartRight) return;
-            
-            isDragging = true;
-            isPanning = e.shiftKey;
-            
-            dragStartScreenX = sx;
-            dragStartScreenY = sy;
-            dragCurrentScreenX = sx;
-            dragCurrentScreenY = sy;
-            
-            dragStartDataX = toDataX(sx);
-            dragStartDataY = toDataY(sy);
-        }});
-        
-        canvas.addEventListener('mousemove', (e) => {{
-            const rect = canvas.getBoundingClientRect();
-            const sx = e.clientX - rect.left;
-            const sy = e.clientY - rect.top;
-            
-            // Show coordinate label
-            const valX = toDataX(sx);
-            const valY = toDataY(sy);
-            document.getElementById('coordinates').innerText = `Time: ${{valX.toFixed(2)}}s, Val: ${{valY.toFixed(3)}}`;
-            
-            if (!isDragging) return;
-            
-            dragCurrentScreenX = sx;
-            dragCurrentScreenY = sy;
-            
-            if (isPanning) {{
-                const dx = valX - dragStartDataX;
-                const dy = valY - dragStartDataY;
-                xMin -= dx;
-                xMax -= dx;
-                yMin -= dy;
-                yMax -= dy;
-                dragStartDataX = toDataX(sx);
-                dragStartDataY = toDataY(sy);
-            }}
-            
+                ctx.fillRect(...box);
+                ctx.strokeRect(...box);
+            }
+            ctx.restore();
+
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.15)';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(area.left, area.top, area.right - area.left, area.bottom - area.top);
+        }
+
+        // Mouse and touch interaction
+        function pointerPosition(event) {
+            const box = canvas.getBoundingClientRect();
+            return [event.clientX - box.left, event.clientY - box.top];
+        }
+
+        canvas.addEventListener('pointerdown', (event) => {
+            const area = plotArea();
+            const [sx, sy] = pointerPosition(event);
+            if (sx < area.left || sx > area.right || sy < area.top || sy > area.bottom) return;
+            canvas.setPointerCapture(event.pointerId);
+            drag = {sx, sy, currentX: sx, currentY: sy, x: toDataX(sx), y: toDataY(sy), isPanning: event.shiftKey};
+        });
+
+        canvas.addEventListener('pointermove', (event) => {
+            const area = plotArea();
+            const [pointerX, pointerY] = pointerPosition(event);
+            const sx = Math.min(Math.max(pointerX, area.left), area.right);
+            const sy = Math.min(Math.max(pointerY, area.top), area.bottom);
+            coordinates.textContent =
+                'Time: ' + toDataX(sx).toFixed(3) + ' s, Value: ' + Number(toDataY(sy).toPrecision(4)) + ' ' + unit;
+            if (!drag) return;
+            drag.currentX = sx;
+            drag.currentY = sy;
+            if (drag.isPanning) {
+                // Keep the point that was grabbed under the pointer
+                const dx = drag.x - toDataX(sx);
+                const dy = drag.y - toDataY(sy);
+                view.x0 += dx;
+                view.x1 += dx;
+                view.y0 += dy;
+                view.y1 += dy;
+            }
             draw();
-        }});
-        
-        window.addEventListener('mouseup', () => {{
-            if (!isDragging) return;
-            isDragging = false;
-            
-            if (!isPanning && dragStartScreenX !== null && dragCurrentScreenX !== null) {{
-                const dX = Math.abs(dragStartScreenX - dragCurrentScreenX);
-                const dY = Math.abs(dragStartScreenY - dragCurrentScreenY);
-                
-                // Threshold to avoid zoom on simple click
-                if (dX > 10 || dY > 10) {{
-                    const x0 = toDataX(Math.min(dragStartScreenX, dragCurrentScreenX));
-                    const x1 = toDataX(Math.max(dragStartScreenX, dragCurrentScreenX));
-                    const y0 = toDataY(Math.max(dragStartScreenY, dragCurrentScreenY)); // y is inverted on screen
-                    const y1 = toDataY(Math.min(dragStartScreenY, dragCurrentScreenY));
-                    
-                    xMin = x0;
-                    xMax = x1;
-                    yMin = y0;
-                    yMax = y1;
-                }}
-            }}
-            
-            dragStartScreenX = null;
-            dragCurrentScreenX = null;
+        });
+
+        canvas.addEventListener('pointerup', () => {
+            if (!drag) return;
+            const {sx, sy, currentX, currentY, isPanning} = drag;
+            drag = null;
+            // Ignore simple clicks; a flat selection zooms only the time axis
+            if (!isPanning && Math.abs(sx - currentX) > 10) {
+                const zoomed = {
+                    x0: toDataX(Math.min(sx, currentX)), x1: toDataX(Math.max(sx, currentX)),
+                    y0: view.y0, y1: view.y1
+                };
+                if (Math.abs(sy - currentY) > 10) {
+                    zoomed.y0 = toDataY(Math.max(sy, currentY));  // y is inverted on screen
+                    zoomed.y1 = toDataY(Math.min(sy, currentY));
+                }
+                Object.assign(view, zoomed);
+            }
             draw();
-        }});
-        
-        canvas.addEventListener('dblclick', () => {{
-            fitLimits();
+        });
+
+        canvas.addEventListener('pointercancel', () => {
+            drag = null;
             draw();
-        }});
-        
-        document.getElementById('btn-zoom-fit').addEventListener('click', () => {{
-            fitLimits();
+        });
+
+        canvas.addEventListener('dblclick', () => {
+            resetView();
             draw();
-        }});
-        
-        document.getElementById('btn-reset').addEventListener('click', () => {{
-            fitLimits();
+        });
+
+        document.getElementById('btn-zoom-fit').addEventListener('click', () => {
+            fitAmplitude();
             draw();
-        }});
-        
+        });
+
+        document.getElementById('btn-reset').addEventListener('click', () => {
+            resetView();
+            draw();
+        });
+
+        // One checkbox per trace
+        for (const trace of traces) {
+            const label = document.createElement('label');
+            label.className = 'checkbox-item';
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.checked = trace.visible;
+            checkbox.addEventListener('change', () => {
+                trace.visible = checkbox.checked;
+                draw();
+            });
+            const dot = document.createElement('span');
+            dot.className = 'color-dot';
+            dot.style.backgroundColor = trace.color;
+            label.append(checkbox, dot, document.createTextNode(trace.name));
+            document.getElementById('traces-toggle').append(label);
+        }
+
+        // Channel selection of multi-channel records
+        const channelSelect = document.getElementById('channel-select');
+        channelNames.forEach((name, i) => channelSelect.add(new Option(name, i)));
+        channelSelect.hidden = channelNames.length < 2;
+        channelSelect.addEventListener('change', () => {
+            channel = Number(channelSelect.value);
+            fitAmplitude();
+            draw();
+        });
+
         // Initialize
-        fitLimits();
-        setTimeout(resizeCanvas, 100);
-        
+        resetView();
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
     </script>
 </body>
 </html>
 """
-    
+
+
+def _to_js_array(samples: np.ndarray) -> str:
+    """JavaScript array with 7 significant digits; NaN and infinite samples become null."""
+    return "[" + ",".join(format(v, '.7g') if math.isfinite(v) else 'null' for v in samples.tolist()) + "]"
+
+
+def _to_js_literal(value: Any) -> str:
+    """JSON text that can be placed inside a <script> element."""
+    return json.dumps(value).replace('<', '\\u003c')
+
+
+def generate_interactive_html_dashboard(record: SignalRecord, path: str) -> None:
+    """
+    Generates a standalone interactive HTML dashboard.
+
+    Embeds the entire signal data series, with 7 significant digits, and renders an
+    interactive zoomable chart using HTML5 canvas and native JavaScript with drag
+    controls. The file works offline.
+
+    Parameters
+    ----------
+    record : SignalRecord
+        The SignalRecord to show, with one or more channels.
+    path : str
+        Target file path.
+    """
+    noise_colors = ['#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#eab308', '#84cc16']
+    traces = [
+        ('noisy', "Noisy Signal", '#f59e0b', 1.5, record.noisy),
+        ('clean', "Clean Signal", '#10b981', 1.8, record.clean),
+    ]
+    traces += [
+        ('noise', f"Noise: {name}", noise_colors[i % len(noise_colors)], 1.0, component)
+        for i, (name, component) in enumerate(record.noise_components.items())
+    ]
+    # Noise components are hidden at first to avoid clutter
+    js_traces = ",\n".join(
+        '{"role": "%s", "name": %s, "color": "%s", "width": %s, "visible": %s, "channels": [%s]}' % (
+            role, _to_js_literal(name), color, line_width, 'false' if role == 'noise' else 'true',
+            ",".join(_to_js_array(channel) for channel in np.atleast_2d(samples))
+        )
+        for role, name, color, line_width, samples in traces
+    )
+    is_ecg = record.signal_type.lower() == 'ecg'
+    channel_names = _ecg_channel_labels(record) if is_ecg else [f"Channel {i}" for i in range(record.n_channels)]
+
+    values = {
+        'GENERATED': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC'),
+        'SIGNAL_TYPE': html.escape(record.signal_type.upper()),
+        'SAMPLING_RATE': f"{record.fs:g} Hz",
+        'DURATION': f"{record.duration_s:.2f} seconds",
+        'N_CHANNELS': str(record.n_channels),
+        'SNR': f"{record.snr_db:.1f} dB" if record.snr_db is not None else "No Noise Added",
+        'TRACES': f"[{js_traces}]",
+        'CHANNEL_NAMES': _to_js_literal(channel_names),
+        'FS': repr(float(record.fs)),
+        'START_TIME': repr(float(record.t[0])),
+        'UNIT': _to_js_literal(record.unit),
+    }
+    page = re.sub(r'__([A-Z_]+?)__', lambda match: values[match.group(1)], _DASHBOARD_TEMPLATE)
+
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, 'w', encoding='utf-8') as f:
-        f.write(html_template)
+        f.write(page)

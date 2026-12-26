@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=61.0.0", "wheel"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "biosignal-simulator"
-version = "0.1.3"
-description = "A classical signal processing library for generating synthetic physiological signals with realistic noise."
+dynamic = ["version"]
+description = "A classical signal-processing library for controlled physiological-signal perturbation experiments."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Rana Talha Khalid", email = "talha.k.rajpoot@gmail.com" }
 ]
@@ -17,6 +18,8 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Medical Science Apps.",
     "Topic :: Scientific/Engineering :: Information Analysis"
 ]
@@ -43,6 +46,9 @@ dev = [
 
 [project.scripts]
 biosignal-sim = "biosignal_simulator.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "biosignal_simulator._version.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["."]
