@@ -24,10 +24,10 @@ PyPI: https://pypi.org/project/biosignal-simulator/
 Interactive Demo: https://colab.research.google.com/github/therajpoots/Biosim/blob/main/demo.ipynb
 
 ### Core Features
-- 🧠 6 BioSignals: ECG (McSharry ODE, 12-lead projection), EEG (resting state, sleep stages, seizures), EMG (MUAPs, muscle fatigue), PPG (dual-wavelength, arterial stiffness), EDA (SCL/SCR decomposition), and Respiration (pathological patterns).
-- ⚡ 10 Physical Noise Engines: Colored noise (Pink, Brown, Blue, Violet), baseline wander, powerline harmonics, motion transient impact bursts, electrode contact popcorn/thermal drift, muscle activity contamination, impulse spikes, ADC quantization, and wearable packet loss/sensor detachment.
-- 🎛️ Dynamic Composer: Schedule time-varying noise envelopes (Ramp, Sigmoid, Periodic, Stochastic) to stress-test filter boundaries.
-- 💾 Exporters: Symmetrical round-trip reads/writes for EDF (European Data Format), WFDB (MIT/PhysioNet formats 16/212), HDF5, CSV comments, and JSON metadata.
+- 🧠 6 BioSignals: configurable ECG, EEG, EMG, PPG, EDA, and respiration generators for controlled software experiments; named states are not clinically validated disease replicas.
+- ⚡ 14 Noise and Artifact Models: white and colored noise (Pink, Brown, Blue, Violet), baseline wander, powerline harmonics, motion, electrode contact, muscle activity, impulse spikes, crosstalk, ADC quantization, sensor detachment, electrode displacement, light leakage, and packet loss.
+- 🎛️ Composer and schedules: verified static additive-SNR scaling plus experimental schedule and dynamic-SNR paths that require task-specific verification.
+- 💾 File formats: EDF (European Data Format), WFDB (MIT/PhysioNet formats 16/212), HDF5, MATLAB, NumPy NPZ, CSV, and JSON can be written and read back.
 - 📈 Metrics & Validation: Bandpass SNR, Wavelet SNR, SEF, SSIM, and automated HTML report generation with interactive charts.
 
 ### Example in 10 Lines of Code:
@@ -107,7 +107,7 @@ biosignal physiological-signals signal-processing dsp ecg eeg emg ppg eda python
    - `r/Python` (Showcase code quality, clean API, and packaging).
    - `r/MachineLearning` (Position as a synthetic data generator for training robust models).
    - `r/datascience` (Discuss the utility of SNR metrics and simulation).
-   - `r/biomedicalengineering` (Talk about clinical validation, EDF, and WFDB formats).
+   - `r/biomedicalengineering` (Talk about noise models, ground truth, EDF, and WFDB formats).
 2. **Dev.to / Medium**:
    - Write a tutorial: *"How to Stress-Test Your ECG/PPG Peak Detection Algorithms in Python in under 10 Lines of Code"*.
 3. **LinkedIn**:

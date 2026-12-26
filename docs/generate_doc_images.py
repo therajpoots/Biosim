@@ -62,7 +62,7 @@ ax.legend(facecolor='#1a1a2e', edgecolor=C['grid'], labelcolor=C['text'])
 r_peaks = detect_r_peaks(sig, 500)
 if len(r_peaks) >= 1:
     rp = r_peaks[0]; rt = t[rp]
-    ax.annotate('R', xy=(rt, sig[rp]), xytext=(rt-0.18, sig[rp]+0.25),
+    ax.annotate('R', xy=(rt, sig[rp]), xytext=(rt-0.18, sig[rp]-0.15),
                 color='#fbbf24', fontsize=11, fontweight='bold',
                 arrowprops=dict(arrowstyle='->', color='#fbbf24', lw=1.2))
 fig.tight_layout(); save(fig, '01_ecg_normal')
@@ -86,7 +86,7 @@ for i, (rhy, hr, lbl, col) in enumerate(rhythms):
     axes[i].set_ylabel(lbl, color=C['text'], fontsize=9)
     if i < 4: axes[i].set_xticks([])
 axes[-1].set_xlabel('Time (s)', color=C['text'], fontsize=11)
-fig.suptitle('ECG Rhythm Library — 5 Arrhythmia Types', color=C['text'], fontsize=14, fontweight='bold')
+fig.suptitle('ECG Rhythm Library — 5 of 18 Rhythms', color=C['text'], fontsize=14, fontweight='bold')
 fig.tight_layout(); fig.subplots_adjust(hspace=0.15); save(fig, '02_ecg_rhythms')
 
 
@@ -134,7 +134,7 @@ for i, (st, lbl, col) in enumerate(states):
     axes[i].set_ylabel(lbl, color=C['text'], fontsize=9)
     if i < 3: axes[i].set_xticks([])
 axes[-1].set_xlabel('Time (s)', color=C['text'], fontsize=11)
-fig.suptitle('EEG Brain States — 4 Physiological Conditions', color=C['text'], fontsize=14, fontweight='bold')
+fig.suptitle('EEG Brain States — 4 of 12 States', color=C['text'], fontsize=14, fontweight='bold')
 fig.tight_layout(); fig.subplots_adjust(hspace=0.2); save(fig, '04_eeg_states')
 
 
@@ -165,21 +165,21 @@ fig.tight_layout(); fig.subplots_adjust(hspace=0.2); save(fig, '05_eeg_multichan
 print("Generating EMG images...")
 from biosignal_simulator import EMGGenerator, EMGConfig
 
-paths = [('normal', 'Normal Motor Unit', C['emg']),
-         ('neuropathic', 'Neuropathic', '#fb923c'),
-         ('als', 'ALS Fasciculations', '#ff6b6b'),
-         ('parkinsons_tremor', "Parkinson's Tremor", '#fbbf24')]
+paths = [('normal', 'intramuscular', 'Normal (needle)', C['emg']),
+         ('neuropathic', 'intramuscular', 'Neuropathic (needle)', '#34d399'),
+         ('als', 'intramuscular', 'ALS (needle)', '#ff6b6b'),
+         ('parkinsons_tremor', 'surface', "Parkinson's Tremor (surface)", '#fbbf24')]
 
 fig, axes = plt.subplots(4, 1, figsize=(14, 9), facecolor=C['bg'])
-for i, (p, lbl, col) in enumerate(paths):
-    g = EMGGenerator(EMGConfig(fs=2000, duration_s=4, pathology=p, seed=42))
+for i, (p, emg_type, lbl, col) in enumerate(paths):
+    g = EMGGenerator(EMGConfig(fs=4000, duration_s=4, emg_type=emg_type, pathology=p, seed=42))
     s = g.generate()
     style_ax(axes[i], xlim=(0, 4))
     axes[i].plot(g.t, s, color=col, lw=0.7)
     axes[i].set_ylabel(lbl, color=C['text'], fontsize=9)
     if i < 3: axes[i].set_xticks([])
 axes[-1].set_xlabel('Time (s)', color=C['text'], fontsize=11)
-fig.suptitle('EMG Pathology Library — 4 Neuromuscular Phenotypes', color=C['text'], fontsize=14, fontweight='bold')
+fig.suptitle('EMG Pathology Library — 4 of 10 Phenotypes', color=C['text'], fontsize=14, fontweight='bold')
 fig.tight_layout(); fig.subplots_adjust(hspace=0.2); save(fig, '06_emg_pathologies')
 
 
@@ -218,7 +218,7 @@ style_ax(ax, xlim=(0, 12))
 ax.plot(t_ppg, s_ppg, color=C['ppg'], lw=1.3)
 ax.set_xlabel('Time (s)', color=C['text'], fontsize=12)
 ax.set_ylabel('Normalized AU', color=C['text'], fontsize=12)
-ax.set_title('PPG — Photoplethysmogram with Respiratory Modulation (15%)', color=C['text'], fontsize=14, fontweight='bold')
+ax.set_title('PPG — Photoplethysmogram with Respiratory Modulation (20%)', color=C['text'], fontsize=14, fontweight='bold')
 fig.tight_layout(); save(fig, '08_ppg_signal')
 
 
@@ -245,9 +245,9 @@ fig.tight_layout(); save(fig, '09_eda_signal')
 # ─────────────────────────────────────────────────────────────────────
 from biosignal_simulator import RespGenerator, RespConfig
 
-resp_variants = [(0.25, 1.0, 0.3, 0.1, 'Normal Eupnea (15 breaths/min)', C['resp']),
-                 (0.1, 1.5, 0.5, 0.3, 'Slow Deep Breathing (6 breaths/min)', '#60a5fa'),
-                 (0.5, 0.7, 0.2, 0.05, 'Rapid Shallow Breathing (30 breaths/min)', '#fb923c')]
+resp_variants = [(0.25, 1.0, 0.3, 0.1, 'Normal (15/min)', C['resp']),
+                 (0.1, 1.5, 0.5, 0.3, 'Slow and Deep (6/min)', '#60a5fa'),
+                 (0.5, 0.7, 0.2, 0.05, 'Rapid and Shallow (30/min)', '#fb923c')]
 
 fig, axes = plt.subplots(3, 1, figsize=(14, 7), facecolor=C['bg'])
 for i, (rr, amp, hk, pn, lbl, col) in enumerate(resp_variants):
@@ -283,8 +283,10 @@ noise_models = [
     (BaselineWander(BaselineWanderConfig(amplitude=0.4, seed=0)), 'Baseline Wander', C['eda']),
     (PowerlineNoise(PowerlineNoiseConfig(f_line_hz=50.0, amplitude=0.15, seed=0)), 'Powerline 50 Hz', C['resp']),
     (MotionArtifact(MotionArtifactConfig(lf_amplitude=0.3, seed=0)), 'Motion Artifact', C['emg']),
-    (ElectrodeNoise(ElectrodeNoiseConfig(popcorn_amplitude=0.1, seed=0)), 'Electrode Noise', C['ppg']),
-    (ImpulseNoise(ImpulseNoiseConfig(rate_hz=3.0, amplitude_scale=1.5, seed=0)), 'Impulse Spikes', '#ff6b6b'),
+    (ElectrodeNoise(ElectrodeNoiseConfig(popcorn_amplitude=0.1, seed=0), initial_polarization_mv=1.0),
+     'Electrode Noise', C['ppg']),
+    (ImpulseNoise(ImpulseNoiseConfig(rate_hz=3.0, amplitude_scale=0.8, amplitude_shape=0.1, seed=0)),
+     'Impulse Spikes', '#ff6b6b'),
 ]
 
 fig, axes = plt.subplots(7, 1, figsize=(14, 12), facecolor=C['bg'])
@@ -310,25 +312,12 @@ g_snr = ECGGenerator(ECGConfig(fs=500, duration_s=5, heart_rate=72, seed=42))
 clean_sig = g_snr.generate()
 t_snr = g_snr.t
 
-# Use BaseNoiseModel.generate_scaled if available, else manual scaling
-gn_cfg = GaussianNoiseConfig(seed=1)
-gn = GaussianNoise(gn_cfg)
-
-def add_noise_at_snr(clean, noise_model, snr_db):
-    raw_noise = noise_model.generate(len(clean), 500)
-    p_sig = np.mean(clean**2)
-    p_noise = np.mean(raw_noise**2)
-    if p_noise > 1e-15:
-        scale = np.sqrt(p_sig / (p_noise * 10**(snr_db/10)))
-        raw_noise *= scale
-    return clean + raw_noise
-
 snr_levels = [30, 15, 5, 0]
 snr_colors = [C['ecg'], '#6366f1', C['resp'], '#ff6b6b']
 
 fig, axes = plt.subplots(4, 1, figsize=(14, 9), facecolor=C['bg'])
 for i, (snr_db, col) in enumerate(zip(snr_levels, snr_colors)):
-    noisy_sig = add_noise_at_snr(clean_sig, GaussianNoise(GaussianNoiseConfig(seed=i)), snr_db)
+    noisy_sig = clean_sig + GaussianNoise(seed=i).generate_scaled(clean_sig, snr_db, 500)
     style_ax(axes[i], xlim=(0, 5))
     axes[i].plot(t_snr, noisy_sig, color=col, lw=0.9)
     axes[i].set_ylabel(f'SNR = {snr_db} dB', color=C['text'], fontsize=10)
@@ -360,8 +349,8 @@ combo_noise = sum(mixed_rec.noise_components.get(k, np.zeros_like(mixed_rec.clea
 
 fig, axes = plt.subplots(3, 1, figsize=(14, 8), facecolor=C['bg'])
 row_data = [(mixed_rec.clean, 'Clean ECG', C['ecg']),
-            (combo_noise, 'Superposed Noise (Gaussian + Powerline + Baseline)', C['noise']),
-            (mixed_rec.noisy, f'Mixed Output (Target SNR=20dB, Achieved≈{snr_str})', '#a78bfa')]
+            (combo_noise, 'Superposed Noise', C['noise']),
+            (mixed_rec.noisy, f'Mixed Output ({snr_str} SNR)', '#a78bfa')]
 for i, (sig, lbl, col) in enumerate(row_data):
     style_ax(axes[i], xlim=(0, 8))
     axes[i].plot(mixed_rec.t, sig, color=col, lw=0.9)
@@ -404,7 +393,7 @@ ax = axes[0, 1]; style_ax(ax)
 ax.semilogy(f_c, p_c, color=C['ecg'], lw=1.2, label='Clean')
 ax.semilogy(f_n, p_n, color=C['noisy'], lw=1.0, alpha=0.8, label='Noisy')
 ax.set_title('Power Spectral Density', color=C['text'], fontsize=11)
-ax.set_xlabel('Frequency (Hz)', color=C['text']); ax.set_ylabel('PSD (V²/Hz)', color=C['text'])
+ax.set_xlabel('Frequency (Hz)', color=C['text']); ax.set_ylabel('PSD (mV²/Hz)', color=C['text'])
 ax.set_xlim(0, 100)
 ax.legend(facecolor='#1a1a2e', edgecolor=C['grid'], labelcolor=C['text'], fontsize=9)
 
@@ -417,16 +406,11 @@ ax.set_title('Wavelet Subband SNR (Haar DWT, L=4)', color=C['text'], fontsize=11
 ax.set_xlabel('Subband', color=C['text']); ax.set_ylabel('SNR (dB)', color=C['text'])
 
 # (d) Summary table
-wsnr = compute_snr_wideband(clean_arr, noisy_arr, fs_m)
-try:
-    from biosignal_simulator.metrics.distortion import compute_prd, compute_ssim_1d, compute_mse
-    prd = compute_prd(clean_arr, noisy_arr)
-    ssim = compute_ssim_1d(clean_arr, noisy_arr)
-    mse = compute_mse(clean_arr, noisy_arr)
-    rows = [('Wideband SNR', f'{wsnr:.2f} dB'), ('PRD (%)', f'{prd:.2f}'),
-            ('SSIM', f'{ssim:.4f}'), ('MSE', f'{mse:.6f}')]
-except Exception:
-    rows = [('Wideband SNR', f'{wsnr:.2f} dB'), ('PRD', 'N/A'), ('SSIM', 'N/A'), ('MSE', 'N/A')]
+from biosignal_simulator.metrics.distortion import compute_prd, compute_ssim_1d, compute_mse
+rows = [('Wideband SNR', f'{compute_snr_wideband(clean_arr, noisy_arr, fs_m):.2f} dB'),
+        ('PRD (%)', f'{compute_prd(clean_arr, noisy_arr):.2f}'),
+        ('SSIM', f'{compute_ssim_1d(clean_arr, noisy_arr):.4f}'),
+        ('MSE (mV²)', f'{compute_mse(clean_arr, noisy_arr):.6f}')]
 ax = axes[1, 1]
 ax.set_facecolor(C['bg']); ax.axis('off')
 ax.set_title('Quality Metric Summary', color=C['text'], fontsize=11)
@@ -457,7 +441,7 @@ noisy_loss, _ = loss_model.apply(clean_w.copy())
 fig, axes = plt.subplots(3, 1, figsize=(14, 8), facecolor=C['bg'])
 for i, (d, lbl, col) in enumerate([(clean_w, 'Clean ECG', C['ecg']),
                                      (noisy_det, 'Sensor Detachment (at t=4s)', '#ff6b6b'),
-                                     (noisy_loss, 'Packet Loss (8% dropout, zero-fill)', C['resp'])]):
+                                     (noisy_loss, 'Packet Loss (8%, zero-fill)', C['resp'])]):
     style_ax(axes[i], xlim=(0, 10))
     axes[i].plot(t_w, d, color=col, lw=0.9)
     axes[i].set_ylabel(lbl, color=C['text'], fontsize=9)
@@ -473,36 +457,23 @@ fig.tight_layout(); fig.subplots_adjust(hspace=0.2); save(fig, '15_wearable_arti
 # ─────────────────────────────────────────────────────────────────────
 print("Generating I/O format comparison...")
 import tempfile
-from biosignal_simulator.io import BiosignalExporter
+from biosignal_simulator import save_record
 
 g_io = ECGGenerator(ECGConfig(fs=500, duration_s=5, heart_rate=72, seed=42))
 rec_io = g_io.to_record()  # SignalRecord via to_record()
 
-try:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        edf_path = os.path.join(tmpdir, 'ecg.edf')
-        BiosignalExporter.export_edf(rec_io, edf_path)
-        edf_size = os.path.getsize(edf_path) / 1024
-
-        h5_path = os.path.join(tmpdir, 'ecg.h5')
-        BiosignalExporter.export_hdf5(rec_io, h5_path)
-        h5_size = os.path.getsize(h5_path) / 1024
-
-        csv_path = os.path.join(tmpdir, 'ecg.csv')
-        BiosignalExporter.export_csv(rec_io, csv_path)
-        csv_size = os.path.getsize(csv_path) / 1024
-
-    formats = ['EDF\n(Binary)', 'HDF5\n(Compressed)', 'CSV\n(Text)']
-    sizes = [edf_size, h5_size, csv_size]
-except Exception as e:
-    print(f"  (I/O demo fallback: {e})")
-    formats = ['EDF', 'HDF5', 'CSV']
-    sizes = [12.0, 28.0, 65.0]
+formats = {'EDF\n(Binary)': 'ecg.edf', 'HDF5\n(Compressed)': 'ecg.h5', 'CSV\n(Text)': 'ecg.csv'}
+sizes = []
+with tempfile.TemporaryDirectory() as tmpdir:
+    for filename in formats.values():
+        path = os.path.join(tmpdir, filename)
+        save_record(rec_io, path)
+        sizes.append(os.path.getsize(path) / 1024)
 
 fmt_colors = [C['ecg'], C['eeg'], C['emg']]
 fig, ax = plt.subplots(figsize=(10, 4.5), facecolor=C['bg'])
 style_ax(ax)
-bars = ax.bar(formats, sizes, color=fmt_colors, width=0.45, alpha=0.9)
+bars = ax.bar(list(formats), sizes, color=fmt_colors, width=0.45, alpha=0.9)
 for bar, sz in zip(bars, sizes):
     ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.5, f'{sz:.1f} KB',
             ha='center', color=C['text'], fontsize=11, fontweight='bold')
@@ -538,7 +509,7 @@ for i, (txt, col) in enumerate([('ECGConfig','#1e3a5f'),('EEGConfig','#1e3a5f'),
 
 # Generator row
 for i, (txt, col) in enumerate([('ECGGenerator','#1a3a2a'),('EEGGenerator','#1a3a2a'),
-                                  ('EMGGenerator','#1a3a2a'),('Noise Models\n(12 types)','#2d1b69')]):
+                                  ('EMGGenerator','#1a3a2a'),('Noise Models\n(14 types)','#2d1b69')]):
     box(ax, 0.3+i*2.4, 4.4, 2.0, 0.7, txt, col, '#6ee7b7', fs=9)
     arrow(ax, 0.7+i*1.6+0.7, 5.8, 1.3+i*2.4, 5.1)
 
@@ -555,7 +526,7 @@ arrow(ax, 5.0, 3.2, 5.0, 2.9)
 for i, (txt, col, fc) in enumerate([('Exporters\n(EDF/WFDB/HDF5)','#1a3a1a','#86efac'),
                                       ('Metrics\n(SNR/PRD/SSIM)','#1a1a3a','#818cf8'),
                                       ('Validation\n(Pan-Tompkins)','#3a1a1a','#fca5a5'),
-                                      ('CLI\n(bss)','#2a1a0a','#fed7aa')]):
+                                      ('CLI\n(biosignal-sim)','#2a1a0a','#fed7aa')]):
     x = 0.5 + i*2.4
     box(ax, x, 0.4, 2.0, 0.9, txt, col, fc, 8.5)
     arrow(ax, 5.0, 2.1, x+1.0, 1.3)

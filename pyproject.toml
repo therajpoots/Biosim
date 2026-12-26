@@ -37,6 +37,7 @@ Homepage = "https://github.com/therajpoots/Biosim"
 Repository = "https://github.com/therajpoots/Biosim"
 Documentation = "https://github.com/therajpoots/Biosim#%F0%9F%93%96-comprehensive-documentation"
 Issues = "https://github.com/therajpoots/Biosim/issues"
+Changelog = "https://github.com/therajpoots/Biosim/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = [

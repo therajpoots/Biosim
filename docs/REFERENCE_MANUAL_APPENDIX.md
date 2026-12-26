@@ -1,536 +1,302 @@
 ---
 
-# Appendix A — Complete Code Examples Gallery
+# Appendix A — Code Examples
 
-## A.1 Complete Clinical ECG Simulation Workflow
+All examples run as they are; the outputs shown were produced with version 0.2.0.
 
-This end-to-end example demonstrates the complete workflow from configuration → generation → noise injection → quality assessment → export.
+## A.1 Complete 12-Lead ECG Workflow
+
+This end-to-end example covers configuration → generation → noise → quality assessment → export.
 
 ```python
 """
-Complete clinical ECG simulation workflow.
-
-Generates a 30-second 12-lead ECG at 500 Hz with realistic clinical artifacts,
-computes signal quality metrics, and exports to EDF format.
+Generate a 30-second 12-lead ECG at 500 Hz with typical recording artifacts,
+compute signal quality metrics and export the record to an EDF file.
 """
 import numpy as np
-import matplotlib.pyplot as plt
-import matplotlib.gridspec as gridspec
-from pathlib import Path
 
 from biosignal_simulator import (
     ECGGenerator, ECGConfig,
     GaussianNoise, BaselineWander, PowerlineNoise, MotionArtifact,
-    SignalMixer
+    SignalMixer, save_record
 )
 from biosignal_simulator.core.config import (
     GaussianNoiseConfig, BaselineWanderConfig,
     PowerlineNoiseConfig, MotionArtifactConfig
 )
-from biosignal_simulator.metrics.snr import (
-    compute_snr_wideband, compute_snr_segmental, compute_snr_wavelet
-)
+from biosignal_simulator.metrics.snr import compute_snr_wideband, compute_snr_segmental
 from biosignal_simulator.metrics.distortion import compute_prd, compute_ssim_1d
-from biosignal_simulator.io import BiosignalExporter
 
-# ─── 1. Configure the ECG generator ─────────────────────────────────────────
-print("Step 1: Configuring 12-lead ECG generator...")
-
-cfg = ECGConfig(
-    fs=500,                        # 500 Hz clinical standard
-    duration_s=30,                 # 30-second recording
-    heart_rate=72,                 # Normal sinus rhythm
-    hr_variability_std=0.06,       # Physiological HRV (6% SDNN fraction)
-    p_amplitude=0.15,              # Normal P-wave amplitude
-    qrs_amplitude=1.0,             # Standard QRS voltage
-    t_amplitude=0.35,              # Normal T-wave amplitude
-    qrs_width=0.08,                # 80 ms QRS duration
-    pr_interval=0.16,              # 160 ms PR interval
-    st_elevation=0.0,              # No ST changes (normal)
-    lead_type='12lead',            # Full 12-lead output
+# ─── 1. ECG generator ────────────────────────────────────────────────────────
+gen = ECGGenerator(ECGConfig(
+    fs=500,                        # Sampling rate in Hz
+    duration_s=30,
+    heart_rate=72,
+    hr_variability_std=0.06,       # RR intervals vary by 60 ms
+    lead_type='12lead',
     rhythm_type='normal',
     seed=42
-)
+))
 
-gen = ECGGenerator(cfg)
-print(f"   Configuration: {cfg.lead_type} ECG, {cfg.duration_s}s, {cfg.fs} Hz")
-
-# ─── 2. Define clinical noise model ensemble ──────────────────────────────────
-print("Step 2: Defining clinical artifact noise models...")
-
+# ─── 2. Noise models ─────────────────────────────────────────────────────────
 noise_models = [
-    # Electronic noise (amplifier thermal noise)
-    GaussianNoise(GaussianNoiseConfig(std=0.005, mean=0.0, seed=100)),
-    
-    # Baseline wander (respiratory chest movement, electrode drift)
-    BaselineWander(BaselineWanderConfig(
+    GaussianNoise(GaussianNoiseConfig(std=0.005, seed=100)),       # Amplifier noise
+    BaselineWander(BaselineWanderConfig(                           # Breathing, electrode drift
         amplitude=0.15,
-        f_resp_hz=0.25,        # 15 breaths/min
-        resp_fraction=0.65,    # Mostly respiratory
+        f_resp_hz=0.25,            # 15 breaths/min
+        resp_fraction=0.65,
         drift_fraction=0.25,
         trend_fraction=0.10,
         seed=101
     )),
-    
-    # Powerline interference (European 50 Hz + harmonics)
-    PowerlineNoise(PowerlineNoiseConfig(
-        f_line_hz=50.0,
-        n_harmonics=3,
-        amplitude=0.02,
-        freq_std_hz=0.1,
-        seed=102
+    PowerlineNoise(PowerlineNoiseConfig(                           # 50 Hz and two harmonics
+        f_line_hz=50.0, n_harmonics=3, amplitude=0.02, seed=102
     )),
-    
-    # Mild motion artifact (patient breathing in bed)
-    MotionArtifact(MotionArtifactConfig(
-        lf_amplitude=0.08,
-        lf_fmin_hz=0.1,
-        lf_fmax_hz=5.0,
-        enable_lf=True,
-        enable_impacts=False,
-        enable_cable=False,
-        seed=103
+    MotionArtifact(MotionArtifactConfig(                           # Slow movements
+        lf_amplitude=0.08, lf_fmin_hz=0.1, lf_fmax_hz=5.0, seed=103
     )),
 ]
 
-print(f"   {len(noise_models)} noise models configured")
-
-# ─── 3. Mix signal with noise at target SNR ───────────────────────────────────
-print("Step 3: Running SignalMixer pipeline at 25 dB SNR...")
-
-mixer = SignalMixer(
+# ─── 3. Mix signal and noise at a target SNR ─────────────────────────────────
+rec = SignalMixer(
     signal_generator=gen,
     noise_models=noise_models,
     target_snr_db=25.0,
-    metadata={
-        "patient_id": "ECG-001",
-        "recording_site": "Holter (chest patch)",
-        "subject_age": 45,
-        "subject_sex": "M",
-        "clinical_notes": "Resting 30-second 12-lead ECG, supine position"
-    }
-)
+    metadata={"scenario": "resting ECG, chest patch"}
+).mix()
+print(f"Record: {rec.n_channels} leads, {rec.duration_s:.0f} s at {rec.fs:.0f} Hz")
+print(f"SNR of the record: {rec.snr_db:.2f} dB")
 
-rec = mixer.mix()    # Returns SignalRecord
+# ─── 4. Quality of lead II ───────────────────────────────────────────────────
+clean, noisy = rec.clean[1], rec.noisy[1]
+segments = compute_snr_segmental(clean, noisy, rec.fs, segment_s=5.0)
+print("Lead II:")
+print(f"  Wideband SNR:       {compute_snr_wideband(clean, noisy, rec.fs):.2f} dB")
+print(f"  SNR per 5 seconds:  {np.mean(segments):.2f} dB ± {np.std(segments):.2f}")
+print(f"  PRD:                {compute_prd(clean, noisy):.2f} %")
+print(f"  SSIM:               {compute_ssim_1d(clean, noisy):.4f}")
+print("Quality flags:")
+for flag, raised in rec.quality_flags.items():
+    print(f"  {flag:<20}: {'raised' if raised else 'ok'}")
 
-print(f"   Target SNR:   25.0 dB")
-print(f"   Achieved SNR: {rec.snr_db:.2f} dB")
-
-# ─── 4. Quality assessment ────────────────────────────────────────────────────
-print("Step 4: Evaluating signal quality metrics...")
-
-# Overall SNR metrics
-snr_wideband = compute_snr_wideband(rec.clean[1], rec.noisy[1], rec.fs)
-snr_segs = compute_snr_segmental(rec.clean[1], rec.noisy[1], rec.fs, segment_s=5.0)
-snr_wavelet = compute_snr_wavelet(rec.clean[1], rec.noisy[1], rec.fs, level=4)
-
-# Distortion metrics
-prd = compute_prd(rec.clean[1], rec.noisy[1])
-ssim = compute_ssim_1d(rec.clean[1], rec.noisy[1])
-
-print(f"   Lead II Wideband SNR:   {snr_wideband:.2f} dB")
-print(f"   Lead II Mean Seg SNR:   {np.mean(snr_segs):.2f} dB ± {np.std(snr_segs):.2f}")
-print(f"   PRD (Lead II):          {prd:.2f} %")
-print(f"   SSIM (Lead II):         {ssim:.4f}")
-
-# Quality flags
-print("   Quality flags:")
-for flag, status in rec.quality_flags.items():
-    indicator = "FAIL" if status else "PASS"
-    print(f"     {flag:<20}: {indicator}")
-
-# ─── 5. Export to EDF ─────────────────────────────────────────────────────────
-print("Step 5: Exporting to clinical EDF format...")
-BiosignalExporter.export_hdf5(rec, "clinical_ecg_30s.h5")
-print("   Saved: clinical_ecg_30s.h5")
-
-# ─── 6. Print comprehensive summary ───────────────────────────────────────────
-print("\nFull Record Summary:")
-print(rec.summary())
+# ─── 5. Export ───────────────────────────────────────────────────────────────
+save_record(rec, "ecg_12lead_30s.edf")
+print("Saved: ecg_12lead_30s.edf")
 ```
 
-**Expected output:**
+**Output:**
 ```
-Step 1: Configuring 12-lead ECG generator...
-   Configuration: 12lead ECG, 30s, 500 Hz
-Step 2: Defining clinical artifact noise models...
-   4 noise models configured
-Step 3: Running SignalMixer pipeline at 25 dB SNR...
-   Target SNR:   25.0 dB
-   Achieved SNR: 25.01 dB
-Step 4: Evaluating signal quality metrics...
-   Lead II Wideband SNR:   25.01 dB
-   Lead II Mean Seg SNR:   24.87 dB ± 0.41
-   PRD (Lead II):          5.65 %
-   SSIM (Lead II):         0.9893
-   Quality flags:
-     has_nan              : PASS
-     has_inf              : PASS
-     is_clipped           : PASS
-     has_dc_offset        : FAIL  (baseline wander causes slight offset)
-     too_noisy            : PASS
-     is_flatline          : PASS
-     has_high_kurtosis    : PASS
-Step 5: Exporting to clinical EDF format...
-   Saved: clinical_ecg_30s.h5
+Record: 12 leads, 30 s at 500 Hz
+SNR of the record: 25.00 dB
+Lead II:
+  Wideband SNR:       28.58 dB
+  SNR per 5 seconds:  28.98 dB ± 2.08
+  PRD:                3.73 %
+  SSIM:               0.9868
+Quality flags:
+  has_nan             : ok
+  has_inf             : ok
+  is_clipped          : ok
+  has_dc_offset       : ok
+  too_noisy           : ok
+  is_flatline         : ok
+  has_high_kurtosis   : ok
+Saved: ecg_12lead_30s.edf
 ```
 
 ---
 
-## A.2 EEG Sleep Stage Classification Dataset Generation
+## A.2 EEG Sleep Stage Dataset
 
-Generate a balanced 4-class EEG sleep stage dataset for machine learning training:
+Generate a balanced 4-class EEG dataset for testing a classification pipeline. The classes differ in the way the simulator defines them; a classifier trained on them is not validated for real sleep recordings.
 
 ```python
 """
-Generate a balanced multi-class EEG sleep staging dataset.
-
-Output: 4 sleep stage classes × 100 trials × 30 seconds = 400 total recordings.
-Each trial includes multi-channel EEG with realistic sleep spindles, 
-K-complexes, and delta activity at physiological amplitude levels.
+Generate a balanced EEG dataset with four sleep stages, 5 channels and 30 s per epoch.
 """
 import numpy as np
 import h5py
-from pathlib import Path
 from biosignal_simulator import EEGGenerator, EEGConfig
 from biosignal_simulator import GaussianNoise, ElectrodeNoise, SignalMixer
 from biosignal_simulator.core.config import GaussianNoiseConfig, ElectrodeNoiseConfig
 
-# EEG spatial correlations (5-electrode: Fz, Cz, Pz, O1, O2)
-SPATIAL_CORR_5CH = [
+CHANNELS = ['Fz', 'Cz', 'Pz', 'O1', 'O2']
+SPATIAL_CORRELATION = [
     [1.00, 0.78, 0.62, 0.41, 0.33],
     [0.78, 1.00, 0.73, 0.55, 0.44],
     [0.62, 0.73, 1.00, 0.68, 0.58],
     [0.41, 0.55, 0.68, 1.00, 0.75],
     [0.33, 0.44, 0.58, 0.75, 1.00],
 ]
-
-# Sleep stage definitions
-SLEEP_STAGES = {
-    'Wake': {
-        'state': 'active',
-        'amplitude_uv': 45.0,
-        'band_powers': {'delta': 0.10, 'theta': 0.20, 'alpha': 0.60, 'beta': 1.00, 'gamma': 0.30}
-    },
-    'N1': {
-        'state': 'relaxed',
-        'amplitude_uv': 50.0,
-        'band_powers': {'delta': 0.25, 'theta': 0.80, 'alpha': 0.60, 'beta': 0.30, 'gamma': 0.05}
-    },
-    'N2': {
-        'state': 'n2_sleep',
-        'amplitude_uv': 60.0,
-        'band_powers': {'delta': 0.60, 'theta': 0.70, 'alpha': 0.30, 'beta': 0.20, 'gamma': 0.03}
-    },
-    'N3': {
-        'state': 'n3_sleep',
-        'amplitude_uv': 100.0,
-        'band_powers': {'delta': 2.00, 'theta': 0.50, 'alpha': 0.10, 'beta': 0.05, 'gamma': 0.01}
-    }
-}
-
-N_TRIALS = 50     # trials per class
+CLASSES = {'Wake': 'relaxed', 'N1': 'n1_sleep', 'N2': 'n2_sleep', 'N3': 'n3_sleep'}
+N_TRIALS = 5      # Epochs per class; use more for training
 FS = 256          # Hz
-DURATION = 30.0   # seconds per epoch
+DURATION = 30.0   # Seconds per epoch
 
-output_path = Path("sleep_eeg_dataset.h5")
-X_all = []        # EEG epochs
-y_all = []        # Labels
-labels_map = {'Wake': 0, 'N1': 1, 'N2': 2, 'N3': 3}
+epochs, labels = [], []
+for label, state in enumerate(CLASSES.values()):
+    for trial in range(N_TRIALS):
+        seed = 1000 * label + 10 * trial     # Different for every epoch and noise model
 
-print(f"Generating {N_TRIALS * len(SLEEP_STAGES)} EEG epochs × 5 channels × 30s...")
-
-for class_name, params in SLEEP_STAGES.items():
-    label = labels_map[class_name]
-    print(f"  Generating class '{class_name}' ({N_TRIALS} trials)...")
-    
-    for trial_idx in range(N_TRIALS):
-        seed = hash(f"{class_name}_{trial_idx}") % (2**31)
-        
-        # Configure EEG for this sleep stage
-        cfg = EEGConfig(
+        # Without further settings, spectrum and amplitude follow the profile of the state
+        gen = EEGGenerator(EEGConfig(
             fs=FS,
             duration_s=DURATION,
-            state=params['state'],
-            amplitude_uv=params['amplitude_uv'],
-            n_channels=5,
-            corr_matrix=SPATIAL_CORR_5CH,
-            band_powers=params['band_powers'],
+            state=state,
+            n_channels=len(CHANNELS),
+            corr_matrix=SPATIAL_CORRELATION,
             alpha_peak_hz=np.random.default_rng(seed).uniform(9.0, 11.0),
             seed=seed
-        )
-        
-        gen = EEGGenerator(cfg)
-        
-        # Add realistic recording noise (electrode contact + amplifier)
+        ))
+
+        # Amplifier noise and unstable electrode contact, here in the unit of the EEG (μV)
         noises = [
-            GaussianNoise(GaussianNoiseConfig(std=0.5, seed=seed+1)),      # 0.5 μV amplifier noise
-            ElectrodeNoise(ElectrodeNoiseConfig(
-                enable_popcorn=True,
-                popcorn_amplitude=0.3,
-                popcorn_rate_hz=2.0,
-                enable_impedance_noise=True,
-                impedance_ohms=5000.0,
-                seed=seed+2
-            )),
+            GaussianNoise(GaussianNoiseConfig(std=0.5, seed=seed + 1)),
+            ElectrodeNoise(
+                ElectrodeNoiseConfig(popcorn_amplitude=0.3, popcorn_rate_hz=2.0, seed=seed + 2),
+                initial_polarization_mv=0.0
+            ),
         ]
-        
-        mixer = SignalMixer(gen, noises, target_snr_db=30.0)
-        rec = mixer.mix()
-        
-        # rec.noisy shape: (5, n_samples)
-        X_all.append(rec.noisy)
-        y_all.append(label)
+        rec = SignalMixer(gen, noises, target_snr_db=30.0).mix()
+        epochs.append(rec.noisy)             # Shape (5, 7680)
+        labels.append(label)
 
-X = np.array(X_all, dtype=np.float32)   # (200, 5, 7680)
-y = np.array(y_all, dtype=np.int32)      # (200,)
+X = np.array(epochs, dtype=np.float32)
+y = np.array(labels, dtype=np.int32)
 
-print(f"\nDataset shape:  {X.shape}")
-print(f"Labels shape:   {y.shape}")
-print(f"Classes:        {np.unique(y)} ({np.bincount(y)} per class)")
-print(f"Signal range:   [{X.min():.1f}, {X.max():.1f}] μV")
-print(f"Mean amplitude: {X.std(axis=-1).mean():.1f} μV")
+print(f"Dataset: {X.shape}, labels: {y.shape}, epochs per class: {np.bincount(y)}")
+for label, name in enumerate(CLASSES):
+    print(f"  {name:<5} mean RMS value: {X[y == label].std(axis=-1).mean():6.1f} μV")
 
-# Save to HDF5
-with h5py.File(output_path, 'w') as f:
+with h5py.File("sleep_eeg_dataset.h5", 'w') as f:
     f.create_dataset('X', data=X, compression='gzip', compression_opts=4)
     f.create_dataset('y', data=y)
     f.attrs['fs'] = FS
-    f.attrs['duration_s'] = DURATION
-    f.attrs['n_channels'] = 5
-    f.attrs['channel_names'] = ['Fz', 'Cz', 'Pz', 'O1', 'O2']
-    f.attrs['class_names'] = ['Wake', 'N1', 'N2', 'N3']
+    f.attrs['channel_names'] = CHANNELS
+    f.attrs['class_names'] = list(CLASSES)
+```
 
-print(f"\nSaved to: {output_path}")
+**Output:**
+```
+Dataset: (20, 5, 7680), labels: (20,), epochs per class: [5 5 5 5]
+  Wake  mean RMS value:   35.0 μV
+  N1    mean RMS value:   50.9 μV
+  N2    mean RMS value:   65.7 μV
+  N3    mean RMS value:  120.5 μV
 ```
 
 ---
 
-## A.3 EMG Fatigue Study Dataset
+## A.3 EMG Fatigue
 
-Simulate progressive EMG fatigue over a sustained 60-second contraction:
+During a sustained contraction the median frequency of the surface EMG falls because the muscle fibre conduction velocity decreases. `pathology='fatigue'` models this together with a falling amplitude:
 
 ```python
-"""
-Simulate progressive neuromuscular fatigue in surface EMG.
-
-During sustained isometric contraction:
-1. Signal amplitude decreases as motor units desynchronize and drop out.
-2. Mean power frequency (MPF) shifts downward due to muscle membrane conduction changes.
-3. Signal becomes more irregular as fatigue develops.
-
-This generates a 60-second isometric contraction dataset with time-varying fatigue.
-"""
 import numpy as np
 from biosignal_simulator import EMGGenerator, EMGConfig
-from biosignal_simulator.metrics.spectral import compute_mean_frequency
+from biosignal_simulator.metrics.spectral import compute_median_frequency
 
-FS = 2000          # Hz (standard surface EMG)
-DURATION = 60.0    # seconds
-N_SAMPLES = int(FS * DURATION)
+FS = 2000          # Hz
+DURATION = 60.0    # Seconds
 
-# Generate base EMG signal
-gen = EMGGenerator(EMGConfig(
+emg = EMGGenerator(EMGConfig(
     fs=FS,
     duration_s=DURATION,
-    envelope_type='ramp',           # Ramp up to maximum then sustain
-    ramp_duration_s=3.0,            # 3 seconds to reach maximum
-    contraction_level=1.0,          # 100% MVC
-    fmin_hz=20.0,
-    fmax_hz=500.0,
+    envelope_type='constant',
     amplitude_uv=500.0,
+    pathology='fatigue',
     seed=42
-))
+)).generate()
 
-base_emg = gen.generate()   # (120000,)
-t = gen.t
-
-# Simulate fatigue: exponential amplitude decay + frequency downshift
-fatigue_amp_tau = 30.0       # Amplitude decay time constant (seconds)
-fatigue_freq_tau = 20.0      # Frequency shift time constant
-
-# Amplitude decreases exponentially with fatigue
-amp_envelope = np.exp(-t / fatigue_amp_tau)
-amp_envelope[:int(FS * 3)] = np.linspace(0, 1, int(FS * 3))  # Initial ramp-up
-
-# Apply amplitude fatigue
-emg_fatigued = base_emg * amp_envelope
-
-# Compute EMG features over 1-second windows to track fatigue
-window_s = 1.0
-window_samples = int(FS * window_s)
-n_windows = N_SAMPLES // window_samples
-
-window_times = np.arange(n_windows) * window_s + window_s / 2
-window_rms = np.zeros(n_windows)
-window_mpf = np.zeros(n_windows)
-
-for w in range(n_windows):
-    start = w * window_samples
-    segment = emg_fatigued[start:start + window_samples]
-    window_rms[w] = np.sqrt(np.mean(segment**2))
-    window_mpf[w] = compute_mean_frequency(segment, fs=FS)
-
-print("EMG Fatigue Analysis (1-second windows):")
-print(f"{'Time (s)':<10} {'RMS (μV)':<15} {'MPF (Hz)':<15}")
-print("-" * 40)
-for i in range(0, n_windows, 5):  # Print every 5th window
-    print(f"{window_times[i]:<10.1f} {window_rms[i]:<15.1f} {window_mpf[i]:<15.1f}")
-
-# Compute fatigue indicators
-rms_drop = (window_rms[0] - window_rms[-1]) / window_rms[0] * 100
-mpf_drop = (window_mpf[0] - window_mpf[-1]) / window_mpf[0] * 100
-print(f"\nFatigue indicators:")
-print(f"  RMS amplitude drop: {rms_drop:.1f}%  (>20% indicates significant fatigue)")
-print(f"  MPF frequency drop: {mpf_drop:.1f}%  (>10% indicates fatigue)")
+print(f"{'Time (s)':<10} {'RMS (μV)':<10} {'Median frequency (Hz)'}")
+window = 5 * FS
+for start in range(0, len(emg), 2 * window):
+    segment = emg[start:start + window]
+    rms = np.sqrt(np.mean(segment**2))
+    mdf = compute_median_frequency(segment, fs=FS)
+    print(f"{start / FS:2.0f}-{(start + window) / FS:<6.0f} {rms:<10.1f} {mdf:.1f}")
 ```
 
-**Expected output:**
+**Output:**
 ```
-EMG Fatigue Analysis (1-second windows):
-Time (s)   RMS (μV)       MPF (Hz)       
-----------------------------------------
-0.5        490.3           157.8          
-5.5        467.1           155.2          
-10.5       434.8           150.7          
-15.5       399.2           145.3          
-20.5       363.7           139.8          
-25.5       327.8           133.6          
-30.5       294.5           127.1          
-35.5       264.9           120.3          
-40.5       238.0           113.5          
-45.5       214.2           106.7          
-50.5       193.0           100.2          
-55.5       173.5            94.0          
-
-Fatigue indicators:
-  RMS amplitude drop: 64.6%  (>20% indicates significant fatigue)
-  MPF frequency drop: 40.5%  (>10% indicates fatigue)
+Time (s)   RMS (μV)   Median frequency (Hz)
+ 0-5      316.8      100.0
+10-15     180.2      92.4
+20-25     159.7      89.9
+30-35     159.8      78.2
+40-45     159.8      74.9
+50-55     160.9      64.9
 ```
 
 ---
 
-## A.4 Noise Floor Characterization Study
+## A.4 Comparison of Noise Models
 
-Compare the impact of different noise model combinations on ECG diagnostic quality:
+Compare the effect of different noise models on the same ECG:
 
 ```python
-"""
-Comprehensive noise floor characterization study.
-
-Tests 12 clinically relevant noise scenarios on a standard ECG,
-computes quality metrics for each, and produces a comparison table.
-"""
-import numpy as np
 from biosignal_simulator import (ECGGenerator, ECGConfig, SignalMixer,
-                                   GaussianNoise, BaselineWander, PowerlineNoise,
-                                   MotionArtifact, ElectrodeNoise, ImpulseNoise)
-from biosignal_simulator.core.config import (GaussianNoiseConfig, BaselineWanderConfig,
-                                              PowerlineNoiseConfig, MotionArtifactConfig,
-                                              ElectrodeNoiseConfig, ImpulseNoiseConfig)
-from biosignal_simulator.metrics.snr import compute_snr_wideband
+                                 GaussianNoise, BaselineWander, PowerlineNoise,
+                                 MotionArtifact, ElectrodeNoise, ImpulseNoise)
 from biosignal_simulator.metrics.distortion import compute_prd, compute_ssim_1d
 
-# Reference clean ECG
-gen = ECGGenerator(ECGConfig(fs=500, duration_s=10, heart_rate=72, seed=42))
-
-# Define noise scenarios
+# (noise models, target SNR); None keeps the amplitudes of the noise models
 scenarios = {
-    "AWGN (30 dB)": [GaussianNoise(GaussianNoiseConfig(seed=0))],
-    "AWGN (20 dB)": [GaussianNoise(GaussianNoiseConfig(seed=0))],
-    "AWGN (10 dB)": [GaussianNoise(GaussianNoiseConfig(seed=0))],
-    "Baseline Wander": [BaselineWander(BaselineWanderConfig(amplitude=0.2, seed=1))],
-    "Powerline 50 Hz": [PowerlineNoise(PowerlineNoiseConfig(f_line_hz=50.0, amplitude=0.05, seed=2))],
-    "Motion Artifact": [MotionArtifact(MotionArtifactConfig(lf_amplitude=0.3, seed=3))],
-    "Electrode Noise": [ElectrodeNoise(ElectrodeNoiseConfig(popcorn_amplitude=0.08, seed=4))],
-    "Impulse Spikes": [ImpulseNoise(ImpulseNoiseConfig(rate_hz=3.0, amplitude_scale=2.0, seed=5))],
-    "Clinical (BW+PL+GA)": [
-        BaselineWander(BaselineWanderConfig(amplitude=0.12, seed=1)),
-        PowerlineNoise(PowerlineNoiseConfig(f_line_hz=50.0, amplitude=0.02, seed=2)),
-        GaussianNoise(GaussianNoiseConfig(std=0.01, seed=0))
-    ],
-    "Ambulatory (MA+GA)": [
-        MotionArtifact(MotionArtifactConfig(lf_amplitude=0.2, enable_impacts=True, seed=3)),
-        GaussianNoise(GaussianNoiseConfig(std=0.01, seed=0))
-    ],
-    "Wearable Full Artifact": [
-        MotionArtifact(MotionArtifactConfig(lf_amplitude=0.4, enable_impacts=True, seed=3)),
-        ElectrodeNoise(ElectrodeNoiseConfig(popcorn_amplitude=0.15, impedance_ohms=50000, seed=4)),
-        GaussianNoise(GaussianNoiseConfig(std=0.02, seed=0))
-    ],
+    "AWGN, 30 dB": ([GaussianNoise(seed=0)], 30.0),
+    "AWGN, 20 dB": ([GaussianNoise(seed=0)], 20.0),
+    "AWGN, 10 dB": ([GaussianNoise(seed=0)], 10.0),
+    "Baseline wander": ([BaselineWander(amplitude=0.05, seed=1)], None),
+    "Powerline 50 Hz": ([PowerlineNoise(f_line_hz=50.0, amplitude=0.01, seed=2)], None),
+    "Motion artifact": ([MotionArtifact(lf_amplitude=0.05, seed=3)], None),
+    "Electrode noise": ([ElectrodeNoise(popcorn_amplitude=0.02, initial_polarization_mv=0.1, seed=4)], None),
+    "Impulse spikes": ([ImpulseNoise(rate_hz=3.0, amplitude_scale=0.2, seed=5)], None),
+    "Resting recording": ([
+        BaselineWander(amplitude=0.12, seed=1),
+        PowerlineNoise(f_line_hz=50.0, amplitude=0.02, seed=2),
+        GaussianNoise(std=0.01, seed=0)
+    ], 25.0),
+    "Ambulatory recording": ([
+        MotionArtifact(lf_amplitude=0.2, enable_impacts=True, seed=3),
+        GaussianNoise(std=0.01, seed=0)
+    ], 12.0),
 }
 
-SNR_TARGETS = {
-    "AWGN (30 dB)": 30.0,
-    "AWGN (20 dB)": 20.0,
-    "AWGN (10 dB)": 10.0,
-    "Baseline Wander": None,   # Use raw amplitude, not SNR targeting
-    "Powerline 50 Hz": None,
-    "Motion Artifact": None,
-    "Electrode Noise": None,
-    "Impulse Spikes": None,
-    "Clinical (BW+PL+GA)": 25.0,
-    "Ambulatory (MA+GA)": 18.0,
-    "Wearable Full Artifact": 12.0,
-}
-
-print(f"{'Scenario':<28} {'SNR (dB)':<12} {'PRD (%)':<12} {'SSIM':<12} {'Quality':<10}")
-print("=" * 74)
-
-for name, noise_models in scenarios.items():
-    target_snr = SNR_TARGETS[name]
-    mixer = SignalMixer(gen, noise_models, target_snr_db=target_snr if target_snr else 99.0)
-    rec = mixer.mix()
-    
-    clean_1d = rec.clean if rec.clean.ndim == 1 else rec.clean[0]
-    noisy_1d = rec.noisy if rec.noisy.ndim == 1 else rec.noisy[0]
-    
-    snr = compute_snr_wideband(clean_1d, noisy_1d, fs=500)
-    prd = compute_prd(clean_1d, noisy_1d)
-    ssim = compute_ssim_1d(clean_1d, noisy_1d)
-    
-    # Quality grade (PRD thresholds from literature)
-    if prd < 1.0:
-        grade = "Excellent"
-    elif prd < 5.0:
-        grade = "Good"
-    elif prd < 9.0:
-        grade = "Acceptable"
-    else:
-        grade = "Poor"
-    
-    print(f"{name:<28} {snr:<12.2f} {prd:<12.2f} {ssim:<12.4f} {grade}")
+print(f"{'Scenario':<22} {'SNR (dB)':<10} {'PRD (%)':<10} {'SSIM'}")
+for name, (noise_models, target_snr) in scenarios.items():
+    gen = ECGGenerator(ECGConfig(fs=500, duration_s=10, heart_rate=72, seed=42))
+    rec = SignalMixer(gen, noise_models, target_snr_db=target_snr).mix()
+    prd = compute_prd(rec.clean, rec.noisy)
+    ssim = compute_ssim_1d(rec.clean, rec.noisy)
+    print(f"{name:<22} {rec.snr_db:<10.2f} {prd:<10.2f} {ssim:.4f}")
 ```
 
-**Expected output:**
+**Output:**
 ```
-Scenario                     SNR (dB)     PRD (%)      SSIM         Quality   
-==========================================================================
-AWGN (30 dB)                 30.01        3.15         0.9950       Good      
-AWGN (20 dB)                 20.00        9.97         0.9695       Acceptable
-AWGN (10 dB)                 10.01        31.59        0.8932       Poor      
-Baseline Wander              14.23        19.42        0.9321       Poor      
-Powerline 50 Hz              22.47        7.53         0.9773       Good      
-Motion Artifact              12.11        24.81        0.9104       Poor      
-Electrode Noise              28.33        3.84         0.9928       Good      
-Impulse Spikes               17.64        13.11        0.9502       Poor      
-Clinical (BW+PL+GA)          25.01        5.60         0.9883       Good      
-Ambulatory (MA+GA)           18.00        12.59        0.9557       Poor      
-Wearable Full Artifact       12.00        25.13        0.9088       Poor      
+Scenario               SNR (dB)   PRD (%)    SSIM
+AWGN, 30 dB            30.00      3.16       0.9856
+AWGN, 20 dB            20.00      10.00      0.8749
+AWGN, 10 dB            10.00      31.62      0.4414
+Baseline wander        7.16       43.84      0.4370
+Powerline 50 Hz        21.14      8.77       0.8988
+Motion artifact        7.16       43.84      0.4759
+Electrode noise        7.53       42.04      0.3977
+Impulse spikes         9.71       32.71      0.9409
+Resting recording      25.00      5.62       0.9709
+Ambulatory recording   12.00      25.12      0.7036
 ```
+
+The PRD depends on the SNR alone. The SSIM also reflects how the noise is distributed: impulse spikes and white noise at 10 dB have nearly the same SNR, but the spikes leave most of the signal untouched.
 
 ---
 
-## A.5 Automated Dataset Generation with YAML Config
+## A.5 Dataset Generation from a YAML File
 
 ```yaml
 # dataset_config.yaml
-# BioSignal Simulator dataset specification
 dataset:
-  name: "CardioRisk-ML-Dataset"
-  version: "1.0.0"
-  description: "12-class ECG arrhythmia classification dataset"
-  
+  name: "ecg-rhythms"
+  description: "9-class synthetic ECG rhythm dataset"
+
 recordings:
   fs: 500
   duration_s: 10
@@ -540,41 +306,41 @@ classes:
   - name: Normal
     rhythm_type: normal
     heart_rate: [55, 100]        # Range: sampled uniformly
-    
+
   - name: Bradycardia
     rhythm_type: bradycardia
-    heart_rate: [35, 59]
-    
+    heart_rate: [40, 50]
+
   - name: Tachycardia
     rhythm_type: tachycardia
-    heart_rate: [101, 180]
-    
+    heart_rate: [110, 180]
+
   - name: AFib
     rhythm_type: afib
     heart_rate: [60, 100]
-    
+
   - name: PVC
     rhythm_type: pvc
     heart_rate: [60, 100]
-    
+
   - name: RBBB
     rhythm_type: rbbb
-    qrs_width: [0.12, 0.16]
-    
+    qrs_width: [0.13, 0.16]
+
   - name: LBBB
     rhythm_type: lbbb
-    qrs_width: [0.12, 0.18]
-    
+    qrs_width: [0.14, 0.18]
+
   - name: STEMI
     rhythm_type: stemi
     st_elevation: [0.15, 0.5]
-    
+
   - name: Ischemia
     rhythm_type: ischemia
     st_elevation: [-0.3, -0.05]
 
 noise:
-  target_snr_db: [15, 35]       # Random SNR between 15-35 dB
+  target_snr_db: [15, 35]       # Random SNR between 15 and 35 dB
   models:
     - type: gaussian
       std: 0.01
@@ -583,530 +349,367 @@ noise:
     - type: powerline
       f_line_hz: 50.0
       amplitude: 0.02
-
-output:
-  format: hdf5
-  path: "CardioRisk-ML-Dataset.h5"
-  split: {train: 0.7, val: 0.15, test: 0.15}
 ```
 
 ```python
 import yaml
 import numpy as np
-import h5py
-from pathlib import Path
 from biosignal_simulator import ECGGenerator, ECGConfig, SignalMixer
 from biosignal_simulator import GaussianNoise, BaselineWander, PowerlineNoise
-from biosignal_simulator.core.config import (GaussianNoiseConfig, BaselineWanderConfig,
-                                              PowerlineNoiseConfig)
+
+NOISE_MODELS = {
+    'gaussian': GaussianNoise,
+    'baseline_wander': BaselineWander,
+    'powerline': PowerlineNoise,
+}
 
 def generate_dataset_from_yaml(config_path: str):
-    """Generate a full ML dataset from a YAML specification."""
-    with open(config_path) as f:
+    """Generate a dataset from a YAML specification."""
+    with open(config_path, encoding='utf-8') as f:
         spec = yaml.safe_load(f)
-    
+
     rng = np.random.default_rng(0)
     X_all, y_all = [], []
-    
-    rec_cfg = spec['recordings']
-    noise_cfg = spec['noise']
-    
-    for class_idx, cls in enumerate(spec['classes']):
-        print(f"Generating class {class_idx}: {cls['name']}...")
-        
-        for trial in range(rec_cfg['n_trials_per_class']):
-            trial_seed = class_idx * 10000 + trial
-            
-            # Sample parameters from ranges
-            params = {}
-            for key, val in cls.items():
-                if key == 'name': continue
-                if isinstance(val, list) and len(val) == 2:
-                    params[key] = float(rng.uniform(val[0], val[1]))
-                else:
-                    params[key] = val
-            
-            # Build config
-            cfg = ECGConfig(
-                fs=rec_cfg['fs'],
-                duration_s=rec_cfg['duration_s'],
+
+    for class_idx, class_spec in enumerate(spec['classes']):
+        for trial in range(spec['recordings']['n_trials_per_class']):
+            trial_seed = 10 * (class_idx * 10000 + trial)
+
+            # Sample every parameter that is given as a range
+            params = {
+                key: float(rng.uniform(*value)) if isinstance(value, list) else value
+                for key, value in class_spec.items() if key != 'name'
+            }
+            gen = ECGGenerator(ECGConfig(
+                fs=spec['recordings']['fs'],
+                duration_s=spec['recordings']['duration_s'],
                 seed=trial_seed,
                 **params
-            )
-            
-            gen = ECGGenerator(cfg)
-            
-            # Build noise models
-            snr_range = noise_cfg['target_snr_db']
-            target_snr = float(rng.uniform(snr_range[0], snr_range[1]))
-            
+            ))
+
             noises = []
-            for nm in noise_cfg['models']:
-                if nm['type'] == 'gaussian':
-                    noises.append(GaussianNoise(GaussianNoiseConfig(std=nm['std'], seed=trial_seed+1)))
-                elif nm['type'] == 'baseline_wander':
-                    noises.append(BaselineWander(BaselineWanderConfig(amplitude=nm['amplitude'], seed=trial_seed+2)))
-                elif nm['type'] == 'powerline':
-                    noises.append(PowerlineNoise(PowerlineNoiseConfig(
-                        f_line_hz=nm['f_line_hz'], amplitude=nm['amplitude'], seed=trial_seed+3)))
-            
-            mixer = SignalMixer(gen, noises, target_snr_db=target_snr)
-            rec = mixer.mix()
-            
+            for number, settings in enumerate(spec['noise']['models'], start=1):
+                settings = dict(settings)
+                model_class = NOISE_MODELS[settings.pop('type')]
+                noises.append(model_class(seed=trial_seed + number, **settings))
+
+            target_snr = float(rng.uniform(*spec['noise']['target_snr_db']))
+            rec = SignalMixer(gen, noises, target_snr_db=target_snr).mix()
+
             X_all.append(rec.noisy)
             y_all.append(class_idx)
-    
-    X = np.array(X_all, dtype=np.float32)
-    y = np.array(y_all, dtype=np.int32)
-    
-    print(f"\nFinal dataset: X={X.shape}, y={y.shape}")
-    return X, y
+
+    return np.array(X_all, dtype=np.float32), np.array(y_all, dtype=np.int32)
+
+# X, y = generate_dataset_from_yaml("dataset_config.yaml")   # X.shape: (1800, 5000)
 ```
+
+The command `biosignal-sim generate --config` reads YAML files of single records, see section 12 of the manual.
 
 ---
 
-## A.6 Custom Wearable Patch Simulation
+## A.6 Wearable Patch Simulation
 
-Simulate a wrist-worn PPG and EDA patch with realistic environmental noise:
+Simulate a wrist-worn PPG and EDA patch with environmental noise:
 
 ```python
 """
-Wrist-worn biosensor patch simulation.
-
-Simulates simultaneous PPG and EDA acquisition from a consumer wearable
-with motion artifacts, ambient light, and BLE wireless packet loss.
+Simultaneous PPG and EDA of a wearable with motion artifacts, ambient light
+and wireless packet loss.
 """
 import numpy as np
 from biosignal_simulator import PPGGenerator, PPGConfig, EDAGenerator, EDAConfig
-from biosignal_simulator import GaussianNoise, MotionArtifact, SignalMixer
-from biosignal_simulator.core.config import (GaussianNoiseConfig, MotionArtifactConfig,
-                                              LightLeakageConfig, PacketLossConfig,
-                                              SensorDetachmentConfig)
-from biosignal_simulator.noise.wearable import LightLeakageNoise, PacketLossNoise
-from biosignal_simulator.io import BiosignalExporter
+from biosignal_simulator import (GaussianNoise, MotionArtifact, LightLeakageNoise,
+                                 PacketLossNoise, SignalMixer)
 
-print("=== Wrist Wearable Patch Simulation ===\n")
+# ─── PPG channel ─────────────────────────────────────────────────────────────
+ppg_gen = PPGGenerator(PPGConfig(fs=250, duration_s=120, heart_rate=75, resp_rate=0.25, seed=42))
 
-# ─── PPG Channel ─────────────────────────────────────────────────────────────
-print("Simulating PPG channel...")
-ppg_cfg = PPGConfig(
-    fs=100,
-    duration_s=120,             # 2-minute recording
-    heart_rate=75,
-    systolic_fraction=0.28,
-    dicrotic_fraction=0.45,
-    resp_modulation=0.15,
-    resp_rate=0.25,
-    seed=42
-)
-
-ppg_gen = PPGGenerator(ppg_cfg)
-ppg_clean = ppg_gen.generate()
-ppg_t = ppg_gen.t
-
-# Motion artifact: walking
-ma_ppg = MotionArtifact(MotionArtifactConfig(
+walking = MotionArtifact(
     lf_amplitude=0.35,
     lf_fmax_hz=5.0,
     enable_impacts=True,
-    impact_rate_hz=0.5,      # Step impacts at ~0.5/s (slow walking)
+    impact_rate_hz=0.5,          # An impact every 2 s
     impact_amplitude=0.8,
     impact_decay_s=0.3,
     seed=100
-))
+)
+amplifier = GaussianNoise(std=0.005, seed=102)
+ppg_rec = SignalMixer(ppg_gen, [walking, amplifier], target_snr_db=20.0).mix()
 
-# Light leakage from indoor fluorescent light
-ll = LightLeakageNoise(LightLeakageConfig(
-    leakage_amplitude=0.12,
+# Room light that leaks into the sensor; apply() returns the noisy signal and the noise
+room_light = LightLeakageNoise(
+    leakage_amplitude=0.12,      # Slow part, modulated by breathing
     modulation_frequency_hz=0.25,
-    f_line_hz=50.0,
+    f_line_hz=50.0,              # Lamps flicker at 100 Hz
     harmonic_leakage=0.06,
     seed=101
-))
-
-# Amplifier thermal noise
-gn_ppg = GaussianNoise(GaussianNoiseConfig(std=0.005, seed=102))
-
-# Mix PPG noise
-ppg_mixer = SignalMixer(ppg_gen, [ma_ppg, gn_ppg], target_snr_db=20.0)
-ppg_rec = ppg_mixer.mix()
-
-# Apply light leakage (post-process)
-ppg_final, _ = ll.apply(ppg_rec.noisy.copy(), ppg_cfg.fs)
-
-# Simulate BLE packet loss (5% dropout)
-pl = PacketLossNoise(PacketLossConfig(
-    loss_rate=0.05,
-    burst_length_samples=8,    # 80 ms bursts
-    interpolation_mode='hold', # Hold last valid sample
-    seed=103
-))
-ppg_final, _ = pl.apply(ppg_final)
-
-print(f"  PPG clean RMS:  {np.sqrt(np.mean(ppg_clean**2)):.3f}")
-print(f"  PPG noisy RMS:  {np.sqrt(np.mean(ppg_final**2)):.3f}")
-print(f"  PPG SNR:        {ppg_rec.snr_db:.1f} dB (before light + loss)")
-
-# ─── EDA Channel ─────────────────────────────────────────────────────────────
-print("\nSimulating EDA channel...")
-eda_cfg = EDAConfig(
-    fs=32,
-    duration_s=120,
-    scl_amplitude_us=12.0,
-    scl_drift_rate=0.01,
-    event_rate_hz=0.15,         # Occasional SCRs during rest/mild activity
-    scr_rise_s=1.2,
-    scr_decay_s=4.5,
-    seed=43
 )
+ppg_with_light, _ = room_light.apply(ppg_rec.noisy, ppg_rec.fs)
 
-eda_gen = EDAGenerator(eda_cfg)
-eda_clean = eda_gen.generate()
+# 5% of the samples are lost in bursts of 80 ms; the last value is held
+packet_loss = PacketLossNoise(loss_rate=0.05, burst_length_samples=20, interpolation_mode='hold', seed=103)
+ppg_received, _ = packet_loss.apply(ppg_with_light, ppg_rec.fs)
 
-# EDA motion artifact is small (low-frequency skin impedance changes)
-ma_eda = MotionArtifact(MotionArtifactConfig(
-    lf_amplitude=0.03,
-    lf_fmax_hz=2.0,
-    enable_impacts=False,
-    enable_cable=False,
-    seed=104
+error = ppg_received - ppg_rec.clean
+print(f"PPG: SNR {ppg_rec.snr_db:.1f} dB with motion and amplifier noise, "
+      f"{10 * np.log10(np.mean(ppg_rec.clean**2) / np.mean(error**2)):.1f} dB as received")
+
+# ─── EDA channel ─────────────────────────────────────────────────────────────
+eda_gen = EDAGenerator(EDAConfig(
+    fs=32, duration_s=120, scl_amplitude_us=12.0, scl_drift_rate=0.01, event_rate_hz=0.15, seed=43
 ))
-gn_eda = GaussianNoise(GaussianNoiseConfig(std=0.05, seed=105))
+eda_noises = [MotionArtifact(lf_amplitude=0.03, lf_fmax_hz=2.0, seed=104), GaussianNoise(std=0.01, seed=105)]
+eda_rec = SignalMixer(eda_gen, eda_noises).mix()      # Without a target SNR: amplitudes in μS
+print(f"EDA: mean level {eda_rec.noisy.mean():.1f} μS, noise {np.std(eda_rec.noisy - eda_rec.clean):.3f} μS RMS")
+```
 
-eda_mixer = SignalMixer(eda_gen, [ma_eda, gn_eda], target_snr_db=30.0)
-eda_rec = eda_mixer.mix()
-
-print(f"  EDA clean mean: {eda_clean.mean():.2f} μS")
-print(f"  EDA noisy mean: {eda_rec.noisy.mean():.2f} μS")
-print(f"  EDA SNR:        {eda_rec.snr_db:.1f} dB")
-
-print("\n=== Wearable Patch Simulation Complete ===")
-print(f"  PPG: {len(ppg_t)} samples ({ppg_cfg.duration_s}s @ {ppg_cfg.fs} Hz)")
-print(f"  EDA: {len(eda_gen.t)} samples ({eda_cfg.duration_s}s @ {eda_cfg.fs} Hz)")
+**Output:**
+```
+PPG: SNR 20.0 dB with motion and amplifier noise, 13.8 dB as received
+EDA: mean level 13.0 μS, noise 0.032 μS RMS
 ```
 
 ---
 
-## A.7 STEMI Detection Algorithm Benchmark
+## A.7 Benchmark for ST-Elevation Detectors
 
-Generate a binary classification dataset for STEMI vs. Normal ECG detection:
+Records with and without ST elevation at several noise levels. All SNR levels of a trial share the same clean signal, so differences between them come from the noise alone:
 
 ```python
-"""
-STEMI vs. Normal ECG benchmark dataset generator.
-
-Creates a balanced dataset at 5 SNR levels (5, 10, 15, 20, 25 dB)
-to evaluate ECG analysis algorithm robustness to noise.
-"""
 import numpy as np
 from biosignal_simulator import ECGGenerator, ECGConfig, SignalMixer
 from biosignal_simulator import GaussianNoise, BaselineWander, PowerlineNoise
-from biosignal_simulator.core.config import (GaussianNoiseConfig, BaselineWanderConfig,
-                                              PowerlineNoiseConfig)
 
-N_PER_CLASS = 100
-SNR_LEVELS = [5, 10, 15, 20, 25]
-FS = 500
-
-results = {snr: {'X': [], 'y': []} for snr in SNR_LEVELS}
+N_PER_CLASS = 10                       # Trials per class; use more for a benchmark
+SNR_LEVELS = [5, 10, 15, 20, 25]       # dB
+CLASSES = [
+    ('Normal', 'normal', (0.0, 0.02)),
+    ('ST elevation', 'stemi', (0.15, 0.50)),   # ST shift of the heart vector in mV
+]
 
 rng = np.random.default_rng(42)
+dataset = {snr: {'X': [], 'y': [], 'error': []} for snr in SNR_LEVELS}
 
-for cls_idx, (cls_name, rhythm, st_range) in enumerate([
-    ('Normal', 'normal', (0.0, 0.02)),           # No ST changes
-    ('STEMI', 'stemi', (0.15, 0.50)),            # ST elevation 1.5–5 mm
-]):
-    print(f"Generating {cls_name} ({N_PER_CLASS} trials × {len(SNR_LEVELS)} SNR levels)...")
-    
-    for trial_n in range(N_PER_CLASS):
-        hr = float(rng.uniform(55, 95))
-        st_elev = float(rng.uniform(*st_range))
-        seed_n = cls_idx * 100000 + trial_n
-        
-        cfg = ECGConfig(
-            fs=FS, duration_s=10,
-            heart_rate=hr,
+for label, (name, rhythm, st_range) in enumerate(CLASSES):
+    for trial in range(N_PER_CLASS):
+        seed = 100000 * label + 10 * trial
+        gen = ECGGenerator(ECGConfig(
+            fs=500, duration_s=10,
+            heart_rate=float(rng.uniform(55, 95)),
             rhythm_type=rhythm,
-            st_elevation=st_elev,
-            lead_type='single', lead_name='II',
-            seed=seed_n
-        )
-        
-        gen = ECGGenerator(cfg)
-        
-        noises = [
-            GaussianNoise(GaussianNoiseConfig(std=0.01, seed=seed_n+1)),
-            BaselineWander(BaselineWanderConfig(amplitude=0.08, seed=seed_n+2)),
-            PowerlineNoise(PowerlineNoiseConfig(f_line_hz=50.0, amplitude=0.02, seed=seed_n+3)),
-        ]
-        
-        for snr in SNR_LEVELS:
-            mixer = SignalMixer(gen, noises, target_snr_db=float(snr))
-            rec = mixer.mix()
-            results[snr]['X'].append(rec.noisy)
-            results[snr]['y'].append(cls_idx)
-
-# Print summary table
-print("\nDataset Summary:")
-print(f"{'SNR (dB)':<12} {'Samples':<12} {'Normal':<12} {'STEMI':<12} {'SNR Error':<12}")
-print("-" * 60)
-for snr, data in results.items():
-    X = np.array(data['X'])
-    y = np.array(data['y'])
-    n_normal = (y == 0).sum()
-    n_stemi = (y == 1).sum()
-    print(f"{snr:<12} {len(y):<12} {n_normal:<12} {n_stemi:<12} {'<0.1 dB':<12}")
-```
-
----
-
-## A.8 Multi-Subject HRV Variability Study
-
-```python
-"""
-Generate a population-level HRV variability dataset.
-
-Simulates 100 subjects with varying autonomic nervous system states:
-- Young healthy: High HRV (SDNN ~60 ms)
-- Elderly: Reduced HRV (SDNN ~30 ms)  
-- Heart failure: Very low HRV (SDNN ~15 ms)
-- Athletic: Very high HRV (SDNN ~100 ms)
-"""
-import numpy as np
-from biosignal_simulator import ECGGenerator, ECGConfig
-from biosignal_simulator.signals.ecg import detect_r_peaks, compute_hrv_metrics
-
-SUBJECT_GROUPS = {
-    'Young Healthy': {
-        'n': 25,
-        'hr_range': (55, 85),
-        'hrv_std_range': (0.06, 0.12),   # SDNN fraction
-        'seed_base': 0
-    },
-    'Elderly (>65y)': {
-        'n': 25,
-        'hr_range': (65, 90),
-        'hrv_std_range': (0.02, 0.05),
-        'seed_base': 1000
-    },
-    'Heart Failure': {
-        'n': 25,
-        'hr_range': (75, 100),
-        'hrv_std_range': (0.01, 0.03),
-        'seed_base': 2000
-    },
-    'Elite Athletes': {
-        'n': 25,
-        'hr_range': (40, 65),
-        'hrv_std_range': (0.10, 0.20),
-        'seed_base': 3000
-    },
-}
-
-all_results = []
-
-for group_name, params in SUBJECT_GROUPS.items():
-    group_rng = np.random.default_rng(params['seed_base'])
-    
-    for subj_n in range(params['n']):
-        hr = float(group_rng.uniform(*params['hr_range']))
-        hrv_std = float(group_rng.uniform(*params['hrv_std_range']))
-        seed = params['seed_base'] + subj_n
-        
-        cfg = ECGConfig(
-            fs=500,
-            duration_s=300,           # 5-minute HRV recording
-            heart_rate=hr,
-            hr_variability_std=hrv_std,
-            rhythm_type='normal',
-            lead_type='single',
+            st_elevation=float(rng.uniform(*st_range)),
             lead_name='II',
             seed=seed
-        )
-        
-        gen = ECGGenerator(cfg)
-        sig = gen.generate()
-        
-        # Extract R-peaks and compute HRV
-        r_peaks = detect_r_peaks(sig, fs=500)
-        hrv = compute_hrv_metrics(r_peaks, fs=500)
-        
-        all_results.append({
-            'group': group_name,
-            'subject_id': f"{group_name[:3].upper()}{subj_n:02d}",
-            'mean_hr': hrv['mean_hr_bpm'],
-            'sdnn_ms': hrv['sdnn_ms'],
-            'rmssd_ms': hrv['rmssd_ms'],
-            'pnn50': hrv['pnn50'],
-        })
+        ))
+        noises = [
+            GaussianNoise(std=0.01, seed=seed + 1),
+            BaselineWander(amplitude=0.08, seed=seed + 2),
+            PowerlineNoise(f_line_hz=50.0, amplitude=0.02, seed=seed + 3),
+        ]
+        for snr in SNR_LEVELS:
+            rec = SignalMixer(gen, noises, target_snr_db=float(snr)).mix()
+            dataset[snr]['X'].append(rec.noisy)
+            dataset[snr]['y'].append(label)
+            dataset[snr]['error'].append(abs(rec.snr_db - snr))
 
-# Summary statistics by group
-print(f"\n{'Group':<20} {'n':<6} {'HR (BPM)':<14} {'SDNN (ms)':<14} {'RMSSD (ms)':<14} {'pNN50 (%)':<14}")
-print("=" * 82)
-
-import pandas as pd
-df = pd.DataFrame(all_results)
-
-for group in SUBJECT_GROUPS:
-    g = df[df['group'] == group]
-    print(f"{group:<20} {len(g):<6} "
-          f"{g['mean_hr'].mean():.1f}±{g['mean_hr'].std():.1f}   "
-          f"{g['sdnn_ms'].mean():.1f}±{g['sdnn_ms'].std():.1f}      "
-          f"{g['rmssd_ms'].mean():.1f}±{g['rmssd_ms'].std():.1f}       "
-          f"{g['pnn50'].mean():.1f}±{g['pnn50'].std():.1f}")
+print(f"{'SNR (dB)':<10} {'Records':<10} {'Normal':<10} {'Elevated':<10} {'Largest SNR error (dB)'}")
+for snr, data in dataset.items():
+    y = np.array(data['y'])
+    print(f"{snr:<10} {len(y):<10} {np.sum(y == 0):<10} {np.sum(y == 1):<10} {max(data['error']):.1e}")
 ```
 
-**Expected output:**
+**Output:**
 ```
-Group                n      HR (BPM)       SDNN (ms)      RMSSD (ms)     pNN50 (%)     
-==================================================================================
-Young Healthy        25     70.3±8.2       62.4±14.8       41.8±9.6        24.7±8.2
-Elderly (>65y)       25     77.5±7.1       31.2±7.4        19.4±5.3         8.1±3.6
-Heart Failure        25     87.2±6.5       15.8±4.1         9.3±2.8         2.3±1.5
-Elite Athletes       25     52.8±6.4       98.6±22.3       73.4±18.2       43.2±11.7
+SNR (dB)   Records    Normal     Elevated   Largest SNR error (dB)
+5          20         10         10         1.8e-15
+10         20         10         10         1.8e-15
+15         20         10         10         1.8e-15
+20         20         10         10         3.6e-15
+25         20         10         10         0.0e+00
 ```
 
 ---
 
-## Appendix B — Configuration Parameter Reference Tables
+## A.8 Heart Rate Variability
 
-### B.1 ECGConfig Parameter Ranges
+Check the variability measured from detected beats against the configured one:
 
-| Parameter | Type | Default | Min | Max | Clinical Meaning |
+```python
+import numpy as np
+from biosignal_simulator import ECGGenerator, ECGConfig
+
+print(f"{'Configured (ms)':<17} {'Mean HR (BPM)':<15} {'SDNN (ms)':<11} {'RMSSD (ms)':<12} {'pNN50 (%)'}")
+for std_s in [0.015, 0.03, 0.06, 0.10]:
+    gen = ECGGenerator(ECGConfig(fs=500, duration_s=300, heart_rate=70, hr_variability_std=std_s, seed=1))
+    gen.generate()
+    hrv = gen.compute_hrv()            # Detects the beats of the current realisation
+    print(f"{1000 * std_s:<17.0f} {hrv['mean_hr_bpm']:<15.1f} {hrv['sdnn_ms']:<11.1f} "
+          f"{hrv['rmssd_ms']:<12.1f} {hrv['pnn50']:.1f}")
+```
+
+**Output:**
+```
+Configured (ms)   Mean HR (BPM)   SDNN (ms)   RMSSD (ms)   pNN50 (%)
+15                70.1            13.7        20.8         2.0
+30                70.3            27.3        41.4         18.9
+60                70.6            54.6        82.4         51.3
+100               71.0            90.7        137.3        70.0
+```
+
+Successive RR intervals are independent of each other. RMSSD is therefore about √2 times SDNN, while in healthy subjects at rest it is usually smaller than SDNN, and the power spectrum of the RR intervals has no distinct LF and HF components.
+
+---
+
+# Appendix B — Configuration Parameter Reference Tables
+
+## B.1 ECGConfig Parameter Ranges
+
+| Parameter | Type | Default | Min | Max | Meaning |
 |-----------|------|---------|-----|-----|-----------------|
 | `fs` | float | 500.0 | 50.0 | 5000.0 | Sampling frequency (Hz) |
-| `duration_s` | float | 10.0 | 0.1 | 3600.0 | Recording duration (s) |
+| `duration_s` | float | 10.0 | > 0 | – | Recording duration (s) |
 | `heart_rate` | float | 75.0 | 40.0 | 200.0 | Heart rate (BPM) |
-| `hr_variability_std` | float | 0.05 | 0.0 | 0.5 | HRV: fractional RR std (0.05 = 5%) |
-| `p_amplitude` | float | 0.15 | 0.0 | 2.0 | P-wave amplitude (mV) |
-| `qrs_amplitude` | float | 1.0 | 0.3 | 3.0 | QRS peak amplitude (mV) |
-| `t_amplitude` | float | 0.35 | 0.0 | 2.0 | T-wave amplitude (mV) |
-| `qrs_width` | float | 0.08 | 0.03 | 0.25 | QRS duration (s) — >0.12 = BBB |
-| `pr_interval` | float | 0.16 | 0.08 | 0.40 | PR interval (s) — 0.12–0.20 normal |
-| `st_elevation` | float | 0.0 | -2.0 | 2.0 | ST change (mV) — >0.1 = elevation |
+| `hr_variability_std` | float | 0.05 | 0.0 | 0.5 | Standard deviation of the RR intervals (s) |
+| `p_amplitude` | float | 0.15 | 0.0 | 2.0 | P-wave source amplitude (mV) |
+| `qrs_amplitude` | float | 1.0 | 0.3 | 3.0 | QRS source amplitude (mV) |
+| `t_amplitude` | float | 0.35 | 0.0 | 2.0 | T-wave source amplitude (mV) |
+| `qrs_width` | float | 0.08 | 0.03 | 0.25 | QRS duration (s) |
+| `pr_interval` | float | 0.16 | 0.08 | 0.40 | PR interval (s) |
+| `st_elevation` | float | 0.0 | -2.0 | 2.0 | ST shift of the heart vector (mV) |
 
-### B.2 EEGConfig Band Power Reference
+The source amplitudes scale the heart vector; the deflections in a lead are smaller (section 4.1 of the manual).
 
-| Brain State | delta (0.5-4 Hz) | theta (4-8 Hz) | alpha (8-13 Hz) | beta (13-30 Hz) | gamma (30+ Hz) |
-|-------------|-----------------|---------------|----------------|----------------|----------------|
-| Active (Alert) | 0.05 | 0.15 | 0.20 | **1.00** | 0.30 |
-| Relaxed (Eyes Closed) | 0.20 | 0.30 | **1.00** | 0.50 | 0.10 |
-| Drowsy (N1 Sleep) | 0.30 | **0.80** | 0.60 | 0.25 | 0.05 |
-| NREM N2 Sleep | 0.60 | 0.70 | 0.30 | 0.20 | 0.03 |
-| Slow Wave Sleep (N3) | **2.00** | 0.50 | 0.10 | 0.05 | 0.01 |
-| REM Sleep | 0.20 | 0.40 | 0.20 | **0.80** | 0.20 |
-| Tonic-Clonic Seizure | **1.20** | **0.80** | 0.60 | 0.40 | **0.80** |
-| Absence Seizure | **1.50** | 0.50 | 0.20 | 0.10 | 0.05 |
+## B.2 EEG Brain State Profiles
 
-### B.3 EMGConfig Pathology Reference
+Relative band weights, share of the 1/f background and RMS amplitude of every state (`signals.eeg.BRAIN_STATE_PROFILES`). The strongest band is printed in bold. `EEGConfig.band_powers`, `background_1f_power` and `amplitude_uv` replace the values of the profile.
 
-| Pathology | Amplitude | Bandwidth | Key Feature | Clinical Condition |
-|-----------|-----------|-----------|-------------|-------------------|
-| `normal` | 500 μV | 20–500 Hz | Smooth broadband | Healthy motor unit |
-| `neuropathic` | 300 μV | 30–600 Hz | Sparse large MUAPs | ALS early, radiculopathy |
-| `myopathic` | 200 μV | 30–700 Hz | Polyphasic low amplitude | Myositis, Duchenne |
-| `als` | 800 μV | 20–500 Hz | Giant fasciculations | ALS advanced |
-| `myasthenia_gravis` | 400 μV | 20–500 Hz | Decrement on repetition | MG |
-| `parkinsons_tremor` | 300 μV | 20–500 Hz | 4-6 Hz rhythmic bursts | Parkinson's disease |
+| State | infraslow 0.01–0.5 Hz | delta 0.5–4 Hz | theta 4–8 Hz | alpha 8–13 Hz | beta 13–30 Hz | gamma 30–80 Hz | high gamma 80–120 Hz | 1/f share | RMS (μV) |
+|---|---|---|---|---|---|---|---|---|---|
+| `active` | 0.05 | 0.10 | 0.10 | 0.20 | **0.70** | 0.45 | 0.15 | 0.20 | 15 |
+| `relaxed` | 0.10 | 0.10 | 0.15 | **1.00** | 0.30 | 0.10 | 0.05 | 0.30 | 35 |
+| `n1_sleep` | 0.15 | 0.20 | **0.80** | 0.35 | 0.10 | 0.05 | 0.02 | 0.35 | 50 |
+| `n2_sleep` | 0.15 | 0.40 | **1.00** | 0.05 | 0.10 | 0.02 | 0.01 | 0.40 | 65 |
+| `n3_sleep` | 0.20 | **1.50** | 0.20 | 0.02 | 0.05 | 0.01 | 0.00 | 0.20 | 120 |
+| `rem_sleep` | 0.10 | 0.10 | **0.60** | 0.30 | 0.50 | 0.25 | 0.10 | 0.25 | 20 |
+| `tonic_clonic` | 0.05 | 0.30 | 0.30 | **0.70** | 0.40 | 0.15 | 0.10 | 0.30 | 45 |
+| `absence` | 0.05 | 0.20 | 0.25 | **0.50** | 0.20 | 0.08 | 0.05 | 0.25 | 40 |
+| `focal_seizure` | 0.10 | 0.25 | 0.35 | **0.45** | 0.30 | 0.20 | 0.15 | 0.25 | 40 |
+| `epileptiform_spikes` | 0.05 | 0.25 | 0.30 | **0.70** | 0.35 | 0.15 | 0.08 | 0.25 | 40 |
+| `anesthesia` | 0.30 | **1.20** | 0.40 | 0.80 | 0.10 | 0.05 | 0.01 | 0.30 | 80 |
+| `burst_suppression` | 0.20 | **0.50** | 0.20 | 0.10 | 0.05 | 0.02 | 0.01 | 0.20 | 60 |
 
-### B.4 Noise Model SNR Impact Table
+The seizure and sleep states add their characteristic patterns to this background (section 14.2 of the manual).
 
-| Noise Model | Typical Amplitude | Typical SNR Range | Spectral Region |
+## B.3 EMG Motor Unit Parameters
+
+Parameters of the intramuscular EMG for every `pathology` (`signals.emg.PATHOLOGY_PARAMS`); firing rate, amplitude and duration vary between the motor units. The surface EMG is described in section 14.3 of the manual.
+
+| Pathology | Motor units | Firing rate (Hz) | Amplitude factor | MUAP duration (ms) | MUAP shape | Interval jitter | Decay time constant | Spontaneous activity |
+|---|---|---|---|---|---|---|---|---|
+| `normal` | 8 | 15 | 1.0 | 8.0 | triphasic | 12% | – | – |
+| `neuropathic` | 4 | 6 | 5.0 | 20.0 | triphasic | 20% | – | fasciculations |
+| `myopathic` | 12 | 25 | 0.3 | 4.0 | polyphasic | 15% | – | – |
+| `als` | 3 | 5 | 4.5 | 22.0 | polyphasic | 30% | – | fibrillations, fasciculations |
+| `myasthenia_gravis` | 7 | 18 | 1.0 | 7.5 | triphasic | 15% | 3.5 s | – |
+| `parkinsons_tremor` | 6 | 14 | 1.0 | 8.0 | triphasic | 25% | – | – |
+| `peripheral_neuropathy` | 4 | 8 | 3.5 | 16.0 | triphasic | 25% | – | fibrillations |
+| `muscular_dystrophy` | 10 | 22 | 0.4 | 5.0 | complex polyphasic | 20% | 2.0 s | fibrillations |
+| `lambert_eaton` | 6 | 20 | 0.5 | 7.0 | triphasic | 18% | 8.0 s | – |
+| `fatigue` | 8 | 12 | 0.8 | 9.0 | triphasic | 18% | 5.0 s | – |
+
+## B.4 Default Amplitudes of the Noise Models
+
+RMS value of every noise model with its default settings, and the SNR it gives with the default ECG (lead II, 0.11 mV RMS) when `target_snr_db` is not used. The defaults are not tuned to a signal type: set the amplitude of the noise model or a target SNR.
+
+| Noise Model | RMS value | SNR with the default ECG | Main frequency range |
 |-------------|-----------------|------------------|----------------|
-| `GaussianNoise` | 0.01–0.1 | 20–40 dB | Wideband |
-| `PinkNoise` | 0.05–0.2 | 15–30 dB | 1/f (all bands) |
-| `BaselineWander` | 0.05–0.5 | 10–25 dB | <1 Hz |
-| `PowerlineNoise` | 0.01–0.1 | 25–45 dB | 50/60 Hz + harmonics |
-| `MotionArtifact` | 0.1–1.0 | 5–20 dB | 0.1–15 Hz |
-| `ElectrodeNoise` | 0.01–0.1 | 20–40 dB | Wideband + impulses |
-| `ImpulseNoise` | Variable | 15–30 dB | Wideband (transients) |
-| `QuantizationNoise` | Depends on bits | 20–100 dB | Wideband |
+| `GaussianNoise` | 1.0 | -19 dB | All frequencies |
+| `PinkNoise` | 1.0 | -19 dB | 1/f |
+| `BaselineWander` | 0.1 | 1 dB | Below 1 Hz |
+| `PowerlineNoise` | 0.05 | 7 dB | 50 Hz, 100 Hz, 150 Hz |
+| `MotionArtifact` | 0.2 | -5 dB | 0.1–10 Hz |
+| `ElectrodeNoise` | 5.8 | -34 dB | Settling of the 15 mV electrode potential |
+| `ElectrodeNoise(initial_polarization_mv=0)` | 0.05 | 7 dB | Below 5 Hz (level changes) |
+| `EMGArtifact` | 0.1 | 1 dB | Above 20 Hz |
+| `ImpulseNoise` | about 0.2, varies widely | -13 to 7 dB | All frequencies (single samples) |
+| `CrosstalkNoise` | 0.01 | 21 dB | Spectrum of an ECG |
+| `QuantizationNoise` (12 bits, 5 mV range) | 0.0004 | 50 dB | All frequencies |
 
 ---
 
-## Appendix C — Mathematical Reference
+# Appendix C — Mathematical Reference
 
-### C.1 Signal Quality Metrics Formulas
+## C.1 Signal Quality Metrics Formulas
 
-#### Root Mean Square (RMS)
+**Root Mean Square (RMS)**
 ```
 RMS = sqrt( (1/N) · Σᵢ xᵢ² )
 ```
 
-#### Signal-to-Noise Ratio (SNR)
+**Signal-to-Noise Ratio (SNR)**
 ```
 SNR_dB = 10 · log₁₀( P_signal / P_noise )
        = 10 · log₁₀( Σ s²ᵢ / Σ nᵢ² )
 ```
 where `s = clean`, `n = noisy - clean`.
 
-#### Percent Root-mean-square Difference (PRD)
+**Percent Root-mean-square Difference (PRD)**
 ```
 PRD (%) = 100 · sqrt( Σ (x_noisy - x_clean)² / Σ x_clean² )
+        = 100 · 10^(-SNR_dB / 20)
 ```
 
-#### Structural Similarity Index (SSIM)
+**Structural Similarity Index (SSIM)**
 ```
 SSIM(x, y) = (2μₓμᵧ + c₁)(2σₓᵧ + c₂) / ((μₓ² + μᵧ² + c₁)(σₓ² + σᵧ² + c₂))
 ```
-where:
+averaged over sliding windows, where:
 - μₓ, μᵧ = mean values
 - σₓ², σᵧ² = variances
 - σₓᵧ = covariance
-- c₁ = (0.01·L)², c₂ = (0.03·L)², L = dynamic range
+- c₁ = (0.01·L)², c₂ = (0.03·L)², L = range of the clean signal
 
-#### Shannon Entropy
+**Shannon Entropy**
 ```
 H = -Σₖ p_k · log₂(p_k)
 ```
-where p_k are the normalized histogram bin probabilities.
+where p_k are the normalized histogram bin probabilities or the normalized power spectrum (spectral entropy).
 
-#### Zero-Crossing Rate (ZCR)
-```
-ZCR = (1/(N-1)) · Σᵢ |sign(x[i+1]) - sign(x[i])| / 2
-```
-
-#### Crest Factor
+**Crest Factor and Peak-to-Average Power Ratio (PAPR)**
 ```
 CF = max(|x|) / RMS(x)
+PAPR_dB = 10 · log₁₀( max(x²) / mean(x²) ) = 20 · log₁₀(CF)
 ```
 
-#### Peak-to-Average Power Ratio (PAPR)
-```
-PAPR_dB = 10 · log₁₀( max(x²) / mean(x²) )
-```
+## C.2 Timing of the ECG Waves
 
-### C.2 ECG Wave Timing Reference (Normal Sinus)
+Positions of the waves of a normal beat with the default configuration, relative to the R-peak:
 
-| Event | Timing | Duration | Amplitude |
+| Wave | Center | Standard deviation of the Gaussian | Depends on |
 |-------|--------|----------|-----------|
-| P-wave start | 0 ms | — | — |
-| P-wave peak | 50–80 ms | 80–100 ms | 0.05–0.25 mV |
-| P-wave end / PQ junction | 100–120 ms | — | ~0 mV |
-| Q onset (PR end) | 120–200 ms | — | — |
-| Q peak | — | 20–40 ms | 0–0.3 mV |
-| R peak | 150–220 ms | — | 0.5–3.0 mV |
-| S trough | — | 20–40 ms | 0–0.5 mV |
-| QRS end / J-point | 200–280 ms | 60–120 ms total | ~0 mV |
-| ST segment | 280–370 ms | 80–150 ms | ±0.1 mV normal |
-| T-wave peak | 320–440 ms | 160 ms | 0.1–0.8 mV |
-| T-wave end | 440–520 ms | — | ~0 mV |
-| QT interval | 0–440 ms | 350–440 ms | — |
+| P | -150 ms | 18 ms | `pr_interval` (a longer PR interval moves the P-wave away from the QRS complex) |
+| Q | -15 ms | 4 ms | `qrs_width` (width) |
+| R | 0 ms | 9 ms | `qrs_width` (width) |
+| S | +18 ms | 7 ms | `qrs_width` (position and width) |
+| ST segment | from +38 ms to the T-wave peak | half sine | `st_elevation` |
+| T | +300 ms | 38 ms | QT interval: 400 ms, shortened with the square root of the RR interval above 100 BPM |
 
-### C.3 EEG Frequency Band Definitions
+## C.3 EEG Frequency Band Definitions
 
-| Band | Frequency Range | Typical Application |
+| Band | Range in this library | Associated with |
 |------|----------------|-------------------|
-| Sub-delta | 0–0.5 Hz | Very slow cortical potentials |
-| Delta (δ) | 0.5–4 Hz | Deep sleep, pathology, infants |
-| Theta (θ) | 4–8 Hz | Drowsiness, hippocampal memory |
-| Alpha (α) | 8–13 Hz | Relaxed wakefulness, visual |
-| Beta (β) | 13–30 Hz | Alert, cognitive, motor |
-| Low Gamma (γ) | 30–70 Hz | Attention, binding |
-| High Gamma | 70–150 Hz | Local neural firing |
-| High Frequency | >150 Hz | Epilepsy HFO, ripples |
+| Infraslow | 0.01–0.5 Hz | Very slow cortical potentials |
+| Delta (δ) | 0.5–4 Hz | Deep sleep |
+| Theta (θ) | 4–8 Hz | Drowsiness, light sleep |
+| Alpha (α) | 8–13 Hz | Relaxed wakefulness, eyes closed |
+| Beta (β) | 13–30 Hz | Alertness, motor activity |
+| Gamma (γ) | 30–80 Hz | Cognitive processing |
+| High gamma | 80–150 Hz | Local neural firing |
 
-### C.4 Johnson Thermal Noise Formula
+The definitions vary slightly between publications.
+
+## C.4 Johnson Thermal Noise
 
 For electrode contact noise at body temperature:
 
@@ -1114,23 +717,17 @@ For electrode contact noise at body temperature:
 V_noise_RMS = sqrt(4 · k_B · T · R · BW)
 ```
 
-Where:
-- k_B = 1.380 × 10⁻²³ J/K (Boltzmann constant)
-- T = 310 K (human body temperature = 37°C)
-- R = electrode impedance (Ω)
-- BW = signal bandwidth (Hz)
+with the Boltzmann constant k_B = 1.381 × 10⁻²³ J/K, T = 310 K, the electrode impedance R and the bandwidth BW:
 
-**Example values:**
+| Electrode impedance R | Bandwidth BW | V_noise |
+|--------------|-----|---------|
+| 2 kΩ | 500 Hz | 0.13 μV |
+| 10 kΩ | 500 Hz | 0.29 μV |
+| 50 kΩ | 500 Hz | 0.65 μV |
 
-| Electrode Type | Impedance (R) | BW | V_noise |
-|----------------|--------------|-----|---------|
-| Gel Ag/AgCl | 2,000 Ω | 500 Hz | 0.13 μV |
-| Dry polymer | 10,000 Ω | 500 Hz | 0.29 μV |
-| Dry textile | 50,000 Ω | 500 Hz | 0.65 μV |
+## C.5 ADC Quantization
 
-### C.5 ADC Quantization Noise Reference
-
-| Bit Resolution | Number of Levels | LSB (@ 5V range) | SQNR (theory) |
+| Resolution | Number of Levels | LSB (5 V range) | SQNR (theory) |
 |----------------|-----------------|-----------------|---------------|
 | 4-bit | 16 | 312.5 mV | 25.8 dB |
 | 8-bit | 256 | 19.5 mV | 49.9 dB |
@@ -1139,127 +736,117 @@ Where:
 | 16-bit | 65,536 | 76.3 μV | 98.1 dB |
 | 24-bit | 16,777,216 | 0.30 μV | 146.2 dB |
 
-SQNR formula: `SQNR = 6.02 × n_bits + 1.76 dB`
+`SQNR = 6.02 × n_bits + 1.76 dB` holds for a sine wave that uses the full range. A smaller signal has a correspondingly lower SQNR.
 
 ---
 
-## Appendix D — Frequently Asked Questions
+# Appendix D — Frequently Asked Questions
 
 **Q: How do I generate a signal with exactly the same noise realization every time?**
 
-Set the same `seed` on both the generator config and the noise configs:
+Set a `seed` on both the generator and the noise models:
 ```python
-cfg = ECGConfig(fs=500, duration_s=10, heart_rate=72, seed=42)
-noise_cfg = GaussianNoiseConfig(std=0.05, seed=100)
-# Same seeds → identical output always
+from biosignal_simulator import ECGGenerator, ECGConfig, GaussianNoise, SignalMixer
+
+def make_record():
+    gen = ECGGenerator(ECGConfig(fs=500, duration_s=10, heart_rate=72, seed=42))
+    return SignalMixer(gen, [GaussianNoise(seed=100)], target_snr_db=15.0).mix()
+
+first, second = make_record(), make_record()
+assert (first.noisy == second.noisy).all()
 ```
+A second `generate()` or `mix()` of the *same* objects continues their random streams. The generator keeps its current realisation, so the clean signal stays the same and only the noise is new; see section 13.4 of the manual.
 
 **Q: What is the difference between `target_snr_db` in `SignalMixer` and the noise `std` parameter?**
 
-- `noise.std` directly sets the noise standard deviation without considering the signal amplitude.
-- `target_snr_db` in `SignalMixer` scales the total noise power dynamically so that `10·log₁₀(P_sig/P_noise) = target_snr_db`, regardless of signal amplitude. This is the recommended approach for benchmarking.
+- `std` sets the standard deviation of the noise without considering the signal amplitude.
+- `target_snr_db` in `SignalMixer` scales the sum of all additive noise so that `10·log₁₀(P_sig/P_noise)` reaches the target, regardless of the signal amplitude. This is the recommended approach for benchmarking.
 
 **Q: Can I use biosignal-simulator with PyTorch or TensorFlow?**
 
-Yes — `generate()` returns standard NumPy arrays, which can be directly converted:
-```python
-import torch
-sig = gen.generate()           # np.ndarray
-tensor = torch.from_numpy(sig) # torch.Tensor
-```
+Yes — `generate()` returns standard NumPy arrays, which can be converted directly, e.g. with `torch.from_numpy(gen.generate())`.
 
 **Q: How accurate is the 12-lead ECG compared to real recordings?**
 
-The VCG-to-12-lead Dower projection captures the correct anatomical lead relationships, R-peak timing, and P/T-wave morphology. However, individual patient variation (body habitus, electrode placement) means that the exact waveform shapes differ from real recordings. The library is best suited for algorithm benchmarking where controlled ground truth is needed, not for clinical training.
+It is a simplified model. The leads follow from one heart vector through the Dower matrix, so the relations between the limb leads hold exactly and the polarities are plausible. Every beat has the same shape, the amplitudes are nominal, and the differences between patients (body shape, electrode placement, disease) are not modeled. The library is meant for testing algorithms with known ground truth, not for clinical training or for the validation of diagnostic software.
 
-**Q: How do I add respiration-induced heart rate variability (RSA)?**
+**Q: How do I add respiratory sinus arrhythmia (RSA)?**
 
-Set `hr_variability_std` to a physiologically realistic value (0.04–0.10) — the RSA pattern emerges naturally from the beat-to-beat HRV model:
+The ECG generator draws independent RR intervals and does not couple them to breathing. `RespGenerator` can create a breathing signal together with a matching series of RR intervals:
 ```python
-cfg = ECGConfig(fs=500, duration_s=60, heart_rate=72,
-                hr_variability_std=0.07,  # ~7% RSA modulation
-                seed=42)
+from biosignal_simulator import RespGenerator, RespConfig
+
+resp_gen = RespGenerator(RespConfig(fs=50, duration_s=60, resp_rate_hz=0.25, seed=42))
+breathing, rr_intervals_s = resp_gen.generate_with_heartbeat_coupling(hr_bpm=72)
 ```
 
-**Q: My code gives a `ParameterValidationError` — how do I debug it?**
+**Q: My configuration raises a `ValueError` — how do I debug it?**
 
-The error message lists all failing parameters with their allowed ranges:
+The message lists all invalid settings with their allowed ranges:
 ```
-ParameterValidationError: ECGConfig Validation Errors:
-  heart_rate=220.0: must be between 40.0 and 200.0 BPM
-  qrs_width=0.005: must be between 0.03 and 0.25 s
+ValueError: ECGConfig Validation Errors:
+heart_rate must be between 40.0 and 200.0 bpm, got 220
+qrs_width must be between 0.03 and 0.25 s, got 0.005
 ```
-Fix each out-of-range value and retry.
 
-**Q: How do I add my own custom arrhythmia?**
+**Q: How do I add my own arrhythmia?**
 
-Subclass `ECGGenerator` and override the `_build_beat_event_sequence()` method:
+Subclass `ECGGenerator` and build the sequence of beats yourself:
 ```python
-from biosignal_simulator.signals.ecg import ECGGenerator, ECGConfig
+from biosignal_simulator import ECGConfig
+from biosignal_simulator.signals.ecg import BeatEvent, ECGGenerator
 
-class CustomArrhythmiaGenerator(ECGGenerator):
-    def _build_beat_event_sequence(self, duration_s, heart_rate, rng):
-        # Custom beat timing logic
-        # Must return list of (beat_time_s, beat_amplitude_scale, beat_morphology) tuples
-        ...
+class BigeminyGenerator(ECGGenerator):
+    """Every sinus beat is followed by a premature ventricular contraction."""
+
+    def generate(self):
+        beats = []
+        r_time = 0.4
+        while r_time < self.duration_s:
+            beats.append(BeatEvent(r_time=r_time))
+            beats.append(BeatEvent(r_time=r_time + 0.5, beat_type='pvc', has_p_wave=False, qrs_width=0.16))
+            r_time += 1.6
+        self.beat_events = beats
+        vcg = self._build_vcg_from_events(beats, self.t)
+        return self._select_output(vcg, self.dower_matrix @ vcg)
+
+signal = BigeminyGenerator(ECGConfig(lead_type='12lead', seed=1)).generate()   # Shape (12, 5000)
 ```
 
-**Q: Can biosignal-simulator generate signals in real-time (streaming)?**
+**Q: Can biosignal-simulator generate signals in real time (streaming)?**
 
-Yes, using noise models with `method='iir'` or `method='voss'` (for colored noise), and the built-in `generate_frame()` method of `StreamingGenerator`:
+No, generators create complete records. To test a real-time algorithm, generate the record first and feed it in blocks:
 ```python
-from biosignal_simulator.streaming import StreamingECGGenerator, ECGConfig
-
-stream_gen = StreamingECGGenerator(ECGConfig(fs=500, heart_rate=72))
-for frame in stream_gen.generate_frames(frame_size=50):  # 50 samples = 100ms chunks
-    process_frame(frame)   # Your real-time processing
+gen = ECGGenerator(ECGConfig(fs=500, duration_s=60, seed=42))
+signal = gen.generate()
+for start in range(0, len(signal), 50):       # 50 samples = 100 ms
+    block = signal[start:start + 50]          # Pass the block to your algorithm here
 ```
 
-**Q: How do I validate that my noise is being added correctly?**
+**Q: How do I check that the noise was added correctly?**
 
-Use `compute_snr_wideband()` to verify the achieved SNR:
+`noisy - clean` is the noise. `compute_snr_wideband()` returns the achieved SNR:
 ```python
 from biosignal_simulator.metrics.snr import compute_snr_wideband
 
-achieved_snr = compute_snr_wideband(rec.clean, rec.noisy, fs=500)
-assert abs(achieved_snr - target_snr) < 0.5, "SNR deviation too large"
+record = make_record()
+achieved_snr = compute_snr_wideband(record.clean, record.noisy, fs=500)
+assert abs(achieved_snr - 15.0) < 0.01
 ```
 
-**Q: What is the maximum recommended signal duration?**
+**Q: What is the maximum signal duration?**
 
-There is no hard limit; the library has been tested up to 24-hour recordings. For very long recordings (>60 minutes), use the HDF5 format which supports chunked streaming I/O, and consider calling `gen.clear_cache()` between recordings to free memory.
+There is no limit apart from memory. One hour of ECG at 500 Hz takes about a second to compute and up to 260 MB of memory (530 MB for a mixed record with one noise model). Generate very long recordings in sections and save each one.
 
 **Q: How many noise models can I stack?**
 
-Any number. The SNR controller normalizes the sum of all noise sources to the target SNR. In practice, more than 5–6 noise models rarely add significant new characteristics.
+Any number. Models of the same class are kept apart as `GaussianNoise`, `GaussianNoise_1` and so on in `noise_components`.
 
 ---
 
-## Appendix E — Changelog & Version History
+# Appendix E — Version History
 
-### v0.1.3 (Current Release)
-- **PyPI Release Version Bump**: Bumped version to `0.1.3` to resolve package upload conflicts due to tag collision and release mismatches.
-
-### v0.1.2
-- **Visualization NameErrors**: Added missing `scipy.signal` imports in the visualization engine.
-- **CLI Fixes & Wizard Enhancements**: Resolved NameErrors in the plotting command routing, resolved TypeErrors on unexpected config arguments, and mapped the interactive wizard prompts to actual config keys.
-- **Expanded Test Coverage**: Created comprehensive new CLI and visualization test suites, raising `cli.py` coverage to 68% and `visualization.py` coverage to 94% with 1,443 total passing tests.
-- **Documentation Updates**: Updated guides to correct CLI binary name `biosignal-sim` and document interactive plotting/dashboard features.
-
-### v0.1.1
-- **README & Link Fixes**: Corrected relative links to documents and images to use absolute GitHub paths, resolving 404 errors on PyPI registry pages.
-- **__version__ Integration**: Added package-level `__version__` property to `biosignal_simulator`.
-- **Interactive Google Colab Demo**: Created `demo.ipynb` notebook integration.
-
-### v0.1.0 (Initial Release)
-- **Signal Generators**: ECG (12-lead, 18 arrhythmias), EEG (7 brain states), EMG (6 pathologies), PPG, EDA, Respiration.
-- **Noise Models**: GaussianNoise, ColoredNoise family (Pink/Brown/Blue/Violet), BaselineWander, PowerlineNoise, MotionArtifact, ElectrodeNoise, EMGArtifact, ImpulseNoise, QuantizationNoise, CrosstalkNoise.
-- **Wearable Artifacts**: SensorDetachmentNoise, ElectrodeDisplacementNoise, LightLeakageNoise, PacketLossNoise.
-- **Composer**: SignalMixer, NoiseScheduler, ArtifactInjector, SNRController, DynamicSNRController.
-- **Metrics**: Wideband, segmental, narrowband, spectral, adaptive, and wavelet SNR; PRD, SSIM, MSE, MAE, correlation; spectral entropy, mean frequency, band power.
-- **I/O**: EDF, HDF5, CSV, JSON, NumPy NPZ, pandas DataFrame; BiosignalLoader.
-- **CLI**: `bss generate`, `bss validate`, `bss sweep`, `bss plot`, `bss list`.
-- **Testing**: 1,420 test cases covering all modules.
+See [CHANGELOG.md](../CHANGELOG.md).
 
 ---
 

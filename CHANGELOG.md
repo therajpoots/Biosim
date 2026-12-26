@@ -1,0 +1,108 @@
+# Changelog
+
+All notable changes to `biosignal-simulator`. Version numbers follow [Semantic Versioning](https://semver.org/); before 1.0, a new minor version may change the generated signals.
+
+## 0.2.0 – 2026-12-26
+
+Every module was reviewed and compared with its documentation, with reference implementations (SciPy, WFDB, MNE) and with the theory. The defects found are fixed and covered by regression tests.
+
+**The same seed gives different signals than version 0.1.3** for most generators and noise models. Keep `biosignal-simulator==0.1.3` to reproduce earlier results, and state the version you used in publications.
+
+### Results of version 0.1.3 to check
+
+If you used one of these features, repeat the analysis with version 0.2.0:
+
+- `PowerlineNoise`: in records of up to 10 s the interference was not at 50 or 60 Hz but wandered to much lower frequencies. The SNR was correct.
+- `MotionArtifact`: a filter transient at the start held most of the power, so the rest of the record was much cleaner than the SNR suggested. `BaselineWander`, the slow EEG bands, the tonic level of EDA and the phase of the breathing had weaker transients of the same kind.
+- Precordial ECG leads (V1–V6): the projection matrix did not match the published one. Lead II is unchanged for normal rhythms with the default QRS width.
+- Time-varying SNR targets with more than one channel: the achieved SNR was wrong, e.g. 0 dB instead of 20 dB.
+- EEG at sampling rates of 1 kHz and more contained only NaN.
+- WFDB files could not be read correctly by other software.
+
+### Changed
+
+- `EEGConfig`: `band_powers`, `background_1f_power` and `amplitude_uv` had no effect and are now used. They default to `None`, which selects the profile of the brain state.
+- Settings passed as keywords next to a configuration object replace those of the object; they were ignored before.
+- `generate()` always draws a new realisation, and `generate_cached()`, `detect_peaks()`, `to_record()`, `SignalMixer` and the feature functions use the signal that was returned last. They silently analysed another realisation before.
+- `BaseSignal.resample()` removes frequencies above the new Nyquist frequency.
+- `compute_ssim_1d` derives its constants from the range of the signal, so the result does not depend on the unit.
+- The median and spectral edge frequencies are interpolated within the spectrum instead of rounded to its grid (7.8 Hz for an EMG at 2 kHz).
+- `validate_signal` evaluates EEG bands of 8–13, 13–30 and 30–80 Hz and EMG frequencies between 10 and 500 Hz.
+- Command line: the default sampling rate depends on the signal type, and the exit code is 0 after success, 1 after an error and 2 for invalid arguments.
+- CSV files of other software: the sampling rate follows from the time column.
+
+### Added
+
+- `save_record()` and `load_record()`, also as `SignalRecord.save()` and `SignalRecord.load()`, choose the format from the file extension.
+- A noise model can have an SNR of its own: `SignalMixer(gen, [(GaussianNoise(), 20.0), BaselineWander()])`.
+- New settings: `RespConfig.pattern`, `PPGConfig.rhythm` and `stiffness_factor`, `EDAConfig.drift_type`, `QuantizationNoiseConfig.saturate`. The first four existed in the code but could not be configured.
+- `remove_baseline(method, signal=...)` corrects any signal, for example the noisy version of a generated one.
+- `EMGGenerator.compute_features()`, like in the other generators.
+- Schedules can be combined with numbers in any order and subtracted: `3 - 0.5 * ramp`.
+- Command line: `--seed`, `--lead-type`, `--version`, an SNR per noise model (`--noise gaussian:25 motion:10`), sweeps over the SNR and over text values, and all file formats.
+- Top-level imports of `DynamicSNRController`, all schedules, `validate_signal`, `sweep_config` and `ClinicalPresets`.
+- Tests on Windows, Linux and macOS with Python 3.10 to 3.14, and with the oldest supported versions of the dependencies.
+
+### Fixed
+
+**Core**
+
+- Narrow and low-frequency filters diverged at sampling rates above 1–2 kHz; all filters use second-order sections now.
+- Band power vanished between the bins of the spectrum at high sampling rates.
+- NaN, infinite and non-numeric settings are rejected with a clear message.
+- The cubic-spline baseline removal did not follow the baseline, and the double-median filter bent it at the ends of the record.
+- Records keep their target SNR and all parameters when they are saved, accept missing samples and do not share metadata with each other. Clean ECG and EDA signals no longer raise quality flags.
+
+**Signals**
+
+- ECG: premature beats came late instead of early; PP intervals were irregular in Wenckebach block; `st_elevation` had almost no effect; `qrs_width` acted twice on the R-wave and was ignored for bundle branch blocks and WPW; the fibrillatory waves of atrial fibrillation were the same 6 Hz tone in every record; bundle branch blocks had no typical late forces.
+- ECG analysis: beats were missed in leads with a negative QRS complex, at high rates and in ventricular tachycardia; the QRS duration was the half-width of the R-wave; several helper functions raised an error.
+- EEG: the states N1 sleep, REM sleep, focal seizure, anesthesia and burst suppression were rejected by `EEGConfig`; spectra of short records and spindles without a time axis raised an error.
+- EMG: the upper band limit was not reached; the envelope and `contraction_level` had no effect on intramuscular recordings; the conditions `fatigue` and `lambert_eaton` and the envelopes `trapezoid` and `staircase` were rejected.
+- PPG: heart rates above 150 BPM were neither generated nor measured correctly.
+- EDA: skin conductance responses were detected at their peak or on single noisy samples.
+- Respiration: named patterns had steps between breaths; the measured rate was rounded to a coarse grid; a flat signal was not recognised as apnea.
+
+**Noise**
+
+- Pink noise had a wrong slope with `method='iir'`; combinations of `method` and exponent that are not supported now give a warning.
+- Very short records (down to one sample) work with every model.
+- Packet loss reaches the requested rate and mean burst length; cubic recovery stays bounded at gaps at the end of a record.
+- Impulses at the end of a record no longer appear at the start of other channels.
+- `CrosstalkNoise` raised an error at low sampling rates and ignored `source_config` given as a dictionary.
+- `SignalMixer` stored the parameters of only one of several noise models of the same class, and applied only the last of several converters or packet-loss models.
+- `QuantizationNoise` and `PacketLossNoise` accept the sampling rate in `apply()` like all other models.
+
+**Metrics, files, validation and plots**
+
+- Narrowband SNR was dominated by filter transients (errors of about 2 dB), PRD of a zero reference is infinite instead of 0, total harmonic distortion works at high sampling rates.
+- EDF files keep the last incomplete second, sampling rates that are not integers, and small amplitudes. WFDB headers follow the standard, and PhysioNet records can be imported.
+- Validation works for several channels, gaps, low sampling rates, fast rhythms and 60 Hz interference. A flat line at the end of a record is found, the level of EDA is not reported as motion.
+- The 12-lead plot made up missing leads from a single one; it now shows only leads that exist. Plots show the right units, and the fatigue plot no longer reports random changes.
+- The interactive dashboard works on displays with scaling and offers a channel selector.
+- Command line: `--hr` applies to PPG, output files get the extension that was given, misspelled YAML settings are reported, and the wizard writes all files next to the record.
+
+**Documentation**
+
+- All examples were executed, and the outputs shown are real. References that could not be verified were removed or corrected.
+
+## 0.1.3 – 2026-06-04
+
+- Version number increased to resolve a conflict of the PyPI upload. This is the version evaluated in the manuscript.
+
+## 0.1.2 – 2026-06-03
+
+- Added missing `scipy.signal` imports in the visualization module.
+- Command line: fixed errors of the `plot` command, of unexpected settings and of the interactive wizard.
+- New tests for the command line and the plots.
+- The documentation uses the correct command name `biosignal-sim`.
+
+## 0.1.1 – 2026-06-03
+
+- Links in the README work on PyPI.
+- Added `biosignal_simulator.__version__`.
+- Added the notebook `demo.ipynb` for Google Colab.
+
+## 0.1.0
+
+- Initial release: generators for ECG, EEG, EMG, PPG, EDA and respiration, noise and wearable artifact models, `SignalMixer` with SNR control, metrics, file export, and command line.
