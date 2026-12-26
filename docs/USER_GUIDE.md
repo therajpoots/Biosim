@@ -117,7 +117,7 @@ Correlation of channels 1 and 2: 0.65
 ---
 
 ### Muscle Activation & Fatigue (EMG)
-Models single-channel surface and intramuscular (needle) electromyograms. The surface EMG is band-limited noise that follows a contraction envelope; the needle EMG is the sum of motor unit spike trains. Ten conditions change the spectrum, amplitude and firing pattern, among them neuropathy, myopathy, ALS with fasciculations, myasthenia gravis, Parkinsonian tremor, and muscle fatigue with a falling median frequency.
+Models surface and intramuscular (needle) electromyograms. The surface EMG is band-limited noise that follows a contraction envelope, and `generate_high_density_semg()` returns a grid of spatially correlated electrodes; the needle EMG is the sum of motor unit spike trains. Ten conditions change the spectrum, amplitude and firing pattern, among them neuropathy, myopathy, ALS with fasciculations, myasthenia gravis, Parkinsonian tremor, and muscle fatigue with a falling median frequency.
 
 ![EMG Pathology Library](images/06_emg_pathologies.png)
 
@@ -233,7 +233,7 @@ Every noise model creates noise with `generate(n_samples, fs)`, scales it to an 
 | `CrosstalkNoise` | Leakage from another signal source | `source_type`, `coupling_factor` |
 | `QuantizationNoise` | Analog-to-digital converter | `n_bits` (12), `v_range` (5.0), `dither` |
 | `SensorDetachmentNoise` | Lead-off with a transient | `detachment_time_s` (5.0) |
-| `ElectrodeDisplacementNoise` | Offset jumps | `displacement_times`, `displacement_amplitudes` |
+| `ElectrodeDisplacementNoise` | Offset jumps | `displacement_times`, `shift_amplitudes` |
 | `LightLeakageNoise` | Ambient light in PPG sensors | `leakage_amplitude`, `f_line_hz` |
 | `PacketLossNoise` | Lost samples of a wireless link | `loss_rate`, `burst_length_samples`, `interpolation_mode` |
 

@@ -994,18 +994,18 @@ plt.savefig('12lead_ecg.png', dpi=150, bbox_inches='tight')
 from biosignal_simulator import ECGGenerator, ECGConfig
 from biosignal_simulator.signals.ecg import detect_r_peaks, compute_hrv_metrics
 
-cfg = ECGConfig(fs=500, duration_s=60, heart_rate=72, hr_variability_std=0.08, seed=42)
+cfg = ECGConfig(fs=500, duration_s=300, heart_rate=72, hr_variability_std=0.08, seed=42)
 gen = ECGGenerator(cfg)
 sig = gen.generate()
 
 # Detect R-peaks using Pan-Tompkins algorithm
 r_peaks = detect_r_peaks(sig, fs=500)
-print(f"Detected R-peaks: {len(r_peaks)}")   # about 72 peaks in 60 s
+print(f"Detected R-peaks: {len(r_peaks)}")   # about 360 peaks in 5 minutes
 
 # Compute HRV time-domain metrics
 hrv = compute_hrv_metrics(r_peaks, fs=500)
 print(f"Mean RR:   {hrv['mean_rr_ms']:.1f} ms")   # expected 833 ms (72 BPM)
-print(f"SDNN:      {hrv['sdnn_ms']:.1f} ms")       # expected 80 ms = hr_variability_std
+print(f"SDNN:      {hrv['sdnn_ms']:.1f} ms")       # expected 80 ms = hr_variability_std, ±3 ms by chance
 print(f"RMSSD:     {hrv['rmssd_ms']:.1f} ms")
 print(f"pNN50:     {hrv['pnn50']:.1f}%")
 print(f"Mean HR:   {hrv['mean_hr_bpm']:.1f} BPM")
@@ -1015,14 +1015,14 @@ print(f"Max RR:    {hrv['max_rr_ms']:.1f} ms")
 
 **Output:**
 ```
-Detected R-peaks: 72
-Mean RR:   834.9 ms
-SDNN:      63.0 ms
-RMSSD:     91.0 ms
-pNN50:     54.3%
-Mean HR:   71.9 BPM
-Min RR:    688.0 ms
-Max RR:    1018.0 ms
+Detected R-peaks: 360
+Mean RR:   832.2 ms
+SDNN:      76.1 ms
+RMSSD:     103.4 ms
+pNN50:     61.2%
+Mean HR:   72.1 BPM
+Min RR:    650.0 ms
+Max RR:    1096.0 ms
 ```
 
 Successive RR intervals are drawn independently, so RMSSD is about 1.4 times SDNN. In a single minute the measured SDNN scatters by about 10% around the configured value.
@@ -1847,7 +1847,7 @@ print(f"8-bit measured:     {snr_8:.1f} dB")
 16-bit theory SQNR: 98.1 dB
 8-bit theory SQNR:  49.9 dB
 16-bit measured:    73.0 dB
-8-bit measured:     21.6 dB
+8-bit measured:     21.5 dB
 ```
 
 The theoretical values hold for a full-scale sine wave without dither. This ECG uses only a small part of the 5 V range, so its SNR is lower: the ratio of signal and range matters as much as the number of bits. Values outside the range are clipped with `saturate=True`.
@@ -2171,8 +2171,8 @@ injector.add(
     jitter_std_s=0.02,
 )
 
-artifacts = injector.apply(clean, fs=500)   # The artifacts alone, same shape as the signal
-noisy = clean + artifacts
+noisy = injector.apply(clean, fs=500)   # The signal with the artifacts added
+artifacts = noisy - clean
 ```
 
 `target_channels` limits an artifact to some channels of a multi-channel signal, and `ArtifactInjector(spatial_coupling=matrix)` spreads artifacts across channels.
@@ -2319,7 +2319,7 @@ rec.export_quality_report("quality_report.md")
 # Convert to pandas DataFrame
 df = rec.to_dataframe()
 print(list(df.columns))
-# ['clean', 'noisy', 'GaussianNoise', 'BaselineWander', 'PowerlineNoise']
+# ['clean', 'noisy', 'noise_GaussianNoise', 'noise_BaselineWander', 'noise_PowerlineNoise']
 # Index: time in seconds
 
 # Write and read a file; the extension selects the format
@@ -2587,7 +2587,7 @@ record_csv = BiosignalImporter.import_csv("ecg_recording.csv", delimiter=";")
 
 # Get as pandas DataFrame, indexed by time
 df = BiosignalExporter.export_dataframe(rec)
-print(df.columns.tolist())   # ['clean', 'noisy', 'GaussianNoise']
+print(df.columns.tolist())   # ['clean', 'noisy', 'noise_GaussianNoise']
 ```
 
 ### Files from other sources
@@ -3023,7 +3023,7 @@ Each rhythm type changes the sequence of beats or their shape. Records of an ect
 | `vfib` | Noise of 3–15 Hz with pulsating amplitude, no beats |
 | `wenckebach` | Cycles of 3–5 regular P-waves; the PR interval grows by 20–40 ms per beat and the last P-wave of the cycle is not conducted |
 | `av_block` | Mobitz II: constant PR interval, every third beat is not conducted |
-| `complete_av_block` | P-waves at 70/min and an independent wide escape rhythm at 25–40/min |
+| `complete_av_block` | P-waves at 65–90/min and an independent wide escape rhythm at 25–40/min |
 | `rbbb`, `lbbb` | QRS of at least 130 or 140 ms with late rightward-anterior or notched leftward forces |
 | `wpw` | PR interval of at most 90 ms, delta wave, QRS of at least 110 ms |
 | `long_qt` | QT interval of 550 ms at rest, broad flat T-wave |
@@ -3423,7 +3423,7 @@ rec = mixer.mix()
 
 ## 18. Testing
 
-The library includes a test suite with more than 1,650 test cases, which runs on Windows, Linux and macOS with Python 3.10 to 3.14 before every release:
+The library includes a test suite with more than 2,000 test cases, which runs on Windows, Linux and macOS with Python 3.10 to 3.14 before every release:
 
 ```bash
 cd Biosim
@@ -3451,7 +3451,8 @@ pytest --cov=biosignal_simulator --cov-report=html
 | `test_validation*.py`, `test_visualization.py` | Signal checks and plots |
 | `test_io*.py` | Round trips of all file formats, damaged files |
 | `test_cli.py` | Command-line interface |
-| `test_regressions_0_2_0.py` | One test for every defect fixed in version 0.2.0 |
+| `test_public_functions.py`, `test_options_and_limits.py` | All remaining functions and options, compared with theory; limits of every setting |
+| `test_regressions_0_2_0.py` | The defects fixed in version 0.2.0 |
 
 ---
 

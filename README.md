@@ -115,7 +115,7 @@ For detailed guides, class APIs, configuration schemas, mathematical background,
 
 ## 🧪 Tests
 
-More than 1,650 test cases check physical parameters, spectra, SNR accuracy, file round trips, invalid input and the command line. They run on Windows, Linux and macOS with Python 3.10 to 3.14 before every release:
+More than 2,000 test cases check physical parameters, spectra, SNR accuracy, file round trips, invalid input and the command line. They run on Windows, Linux and macOS with Python 3.10 to 3.14 before every release:
 
 ```bash
 git clone https://github.com/therajpoots/Biosim.git

@@ -24,7 +24,7 @@ If you used one of these features, repeat the analysis with version 0.2.0:
 - `EEGConfig`: `band_powers`, `background_1f_power` and `amplitude_uv` had no effect and are now used. They default to `None`, which selects the profile of the brain state.
 - Settings passed as keywords next to a configuration object replace those of the object; they were ignored before.
 - `generate()` always draws a new realisation, and `generate_cached()`, `detect_peaks()`, `to_record()`, `SignalMixer` and the feature functions use the signal that was returned last. They silently analysed another realisation before.
-- `BaseSignal.resample()` removes frequencies above the new Nyquist frequency.
+- `BaseSignal.resample()` removes frequencies above the new Nyquist frequency with every method and at every ratio of the rates.
 - `compute_ssim_1d` derives its constants from the range of the signal, so the result does not depend on the unit.
 - The median and spectral edge frequencies are interpolated within the spectrum instead of rounded to its grid (7.8 Hz for an EMG at 2 kHz).
 - `validate_signal` evaluates EEG bands of 8–13, 13–30 and 30–80 Hz and EMG frequencies between 10 and 500 Hz.
@@ -48,7 +48,7 @@ If you used one of these features, repeat the analysis with version 0.2.0:
 **Core**
 
 - Narrow and low-frequency filters diverged at sampling rates above 1–2 kHz; all filters use second-order sections now.
-- Band power vanished between the bins of the spectrum at high sampling rates.
+- Band powers depended on the sampling rate: narrow bands vanished between the bins of the spectrum above 500 Hz, and strong rhythms leaked into neighbouring bands.
 - NaN, infinite and non-numeric settings are rejected with a clear message.
 - The cubic-spline baseline removal did not follow the baseline, and the double-median filter bent it at the ends of the record.
 - Records keep their target SNR and all parameters when they are saved, accept missing samples and do not share metadata with each other. Clean ECG and EDA signals no longer raise quality flags.
@@ -58,7 +58,7 @@ If you used one of these features, repeat the analysis with version 0.2.0:
 - ECG: premature beats came late instead of early; PP intervals were irregular in Wenckebach block; `st_elevation` had almost no effect; `qrs_width` acted twice on the R-wave and was ignored for bundle branch blocks and WPW; the fibrillatory waves of atrial fibrillation were the same 6 Hz tone in every record; bundle branch blocks had no typical late forces.
 - ECG analysis: beats were missed in leads with a negative QRS complex, at high rates and in ventricular tachycardia; the QRS duration was the half-width of the R-wave; several helper functions raised an error.
 - EEG: the states N1 sleep, REM sleep, focal seizure, anesthesia and burst suppression were rejected by `EEGConfig`; spectra of short records and spindles without a time axis raised an error.
-- EMG: the upper band limit was not reached; the envelope and `contraction_level` had no effect on intramuscular recordings; the conditions `fatigue` and `lambert_eaton` and the envelopes `trapezoid` and `staircase` were rejected.
+- EMG: the upper band limit was not reached; the envelope and `contraction_level` had no effect on intramuscular recordings; the conditions `fatigue` and `lambert_eaton` and the envelopes `trapezoid` and `staircase` were rejected; the amplitude of the high-density array fell with the channel number.
 - PPG: heart rates above 150 BPM were neither generated nor measured correctly.
 - EDA: skin conductance responses were detected at their peak or on single noisy samples.
 - Respiration: named patterns had steps between breaths; the measured rate was rounded to a coarse grid; a flat signal was not recognised as apnea.
@@ -71,7 +71,7 @@ If you used one of these features, repeat the analysis with version 0.2.0:
 - Impulses at the end of a record no longer appear at the start of other channels.
 - `CrosstalkNoise` raised an error at low sampling rates and ignored `source_config` given as a dictionary.
 - `SignalMixer` stored the parameters of only one of several noise models of the same class, and applied only the last of several converters or packet-loss models.
-- `QuantizationNoise` and `PacketLossNoise` accept the sampling rate in `apply()` like all other models.
+- `QuantizationNoise` and `PacketLossNoise` accept the sampling rate in `apply()` like all other models. Noise shaping acts on the dither as well.
 
 **Metrics, files, validation and plots**
 
@@ -81,6 +81,10 @@ If you used one of these features, repeat the analysis with version 0.2.0:
 - The 12-lead plot made up missing leads from a single one; it now shows only leads that exist. Plots show the right units, and the fatigue plot no longer reports random changes.
 - The interactive dashboard works on displays with scaling and offers a channel selector.
 - Command line: `--hr` applies to PPG, output files get the extension that was given, misspelled YAML settings are reported, and the wizard writes all files next to the record.
+
+**Tests**
+
+- 2,062 tests execute every function of the package and 96% of its statements (0.1.3: 1,443 tests, 71%).
 
 **Documentation**
 
