@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
   workflow_call:  # The release workflow runs these jobs before it publishes
+    inputs:
+      systems:
+        description: JSON list of the runners for the test matrix
+        type: string
 
 permissions:
   contents: read
@@ -17,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(inputs.systems || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     runs-on: ${{ matrix.os }}
     steps:

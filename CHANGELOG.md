@@ -84,7 +84,7 @@ If you used one of these features, repeat the analysis with version 0.2.0:
 
 **Tests**
 
-- 2,062 tests execute every function of the package and 96% of its statements (0.1.3: 1,443 tests, 71%).
+- 2,062 tests execute every concrete function of the package and 96% of its statements (0.1.3: 1,443 tests, 71%).
 
 **Documentation**
 
