@@ -216,6 +216,13 @@ class NoiseConfig:
 # 6. Base Signal Generator Class
 # =====================================================================
 
+def _limit_band(signal: np.ndarray, rate_ratio: float) -> np.ndarray:
+    """Remove content above 80 % of the new Nyquist frequency before the rate is reduced."""
+    from scipy.signal import cheby1
+    from biosignal_simulator.core.math_utils import zero_phase_sosfilt
+    return zero_phase_sosfilt(cheby1(8, 0.05, 0.8 * rate_ratio, output='sos'), signal)
+
+
 def _remember_realisation(generate: Callable[..., np.ndarray]) -> Callable[..., np.ndarray]:
     """Wrap ``generate`` so that the returned signal becomes the generator's current realisation."""
     @functools.wraps(generate)
@@ -430,11 +437,8 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
         t_new = np.minimum(np.arange(n_new_samples, dtype=np.float64) / new_fs, self._t[-1])
 
         try:
-            if new_fs < self.fs and method != InterpolationMethod.LANCZOS:
-                # The Lanczos path uses a polyphase filter that already limits the band
-                from scipy.signal import cheby1
-                from biosignal_simulator.core.math_utils import zero_phase_sosfilt
-                signal = zero_phase_sosfilt(cheby1(8, 0.05, 0.8 * new_fs / self.fs, output='sos'), signal)
+            if new_fs < self.fs and method != InterpolationMethod.LANCZOS:  # Limits the band itself
+                signal = _limit_band(signal, new_fs / self.fs)
             if signal.ndim == 2:
                 return np.array([self._interpolate_1d(self._t, channel, t_new, method) for channel in signal])
             return self._interpolate_1d(self._t, signal, t_new, method)
@@ -468,80 +472,46 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
     def _lanczos_interpolation(self, t_orig: np.ndarray, x: np.ndarray, t_new: np.ndarray, a: int = 3) -> np.ndarray:
         """
         Lanczos windowed sinc interpolation for high-fidelity resampling.
-        
-        B-16 FIX: The original pure-Python loop was O(N) in Python iterations.
-        This implementation uses scipy.signal.resample_poly for dramatically faster
-        polyphase resampling with anti-aliasing when possible, and falls back to
-        the legacy kernel loop only when the input/output grids are irregular.
-        
+
+        Ratios of small integers use a polyphase filter, which also limits the band when the
+        rate is reduced. Other ratios are evaluated with the kernel
+            L(t) = sinc(t) * sinc(t / a)  for -a < t < a
+        after a lowpass filter if needed.
+
         Parameters
         ----------
         t_orig : np.ndarray
-            Original time vector.
+            Original uniform time grid.
         x : np.ndarray
             Original signal values.
         t_new : np.ndarray
-            Target time vector.
+            Target uniform time grid.
         a : int
-            Lanczos kernel size parameter (default: 3). Only used in fallback path.
+            Kernel half-width in samples (default: 3).
+
+        Returns
+        -------
+        np.ndarray
+            Interpolated signal values.
         """
-        from scipy.signal import resample_poly
         from math import gcd
-        
-        n_orig = len(x)
-        n_new = len(t_new)
-        
-        # Fast path: uniform-to-uniform resampling via polyphase filter
-        if n_orig >= 2 and n_new >= 1:
-            try:
-                # Compute rational ratio up/down
-                ratio_num = n_new
-                ratio_den = n_orig
-                common = gcd(ratio_num, ratio_den)
-                up = ratio_num // common
-                down = ratio_den // common
-                # Cap factor to avoid huge filter for extreme ratios
-                if max(up, down) <= 1000:
-                    resampled = resample_poly(x, up, down, padtype='line')
-                    # Trim or pad to exact target length
-                    if len(resampled) >= n_new:
-                        return resampled[:n_new]
-                    else:
-                        return np.pad(resampled, (0, n_new - len(resampled)), mode='edge')
-            except Exception:
-                pass  # fall through to legacy path
-        
-        # Legacy Lanczos kernel fallback for irregular grids
-        def sinc(t):
-            return np.sinc(t)
-            
-        def lanczos_kernel(t):
-            val = sinc(t) * sinc(t / a)
-            val[np.abs(t) >= a] = 0.0
-            return val
-            
-        y = np.zeros(n_new)
-        dt = t_orig[1] - t_orig[0] if len(t_orig) > 1 else 1.0
-        
-        for i, t_val in enumerate(t_new):
-            center_idx = np.searchsorted(t_orig, t_val)
-            start_idx = max(0, center_idx - a - 1)
-            end_idx = min(len(t_orig), center_idx + a + 1)
-            
-            t_slice = t_orig[start_idx:end_idx]
-            x_slice = x[start_idx:end_idx]
-            
-            diffs = (t_val - t_slice) / dt
-            weights = lanczos_kernel(diffs)
-            
-            sum_w = np.sum(weights)
-            if abs(sum_w) > 1e-12:
-                y[i] = np.sum(x_slice * weights) / sum_w
-            else:
-                y[i] = 0.0
-                
-        return y
-        
+
+        n_orig, n_new = len(x), len(t_new)
+        common = gcd(n_new, n_orig)
+        up, down = n_new // common, n_orig // common
+        if max(up, down) <= 1000:
+            from scipy.signal import resample_poly
+            return resample_poly(x, up, down, padtype='line')[:n_new]
+
+        if n_new < n_orig:
+            x = _limit_band(x, n_new / n_orig)
+        position = (t_new - t_orig[0]) / (t_orig[1] - t_orig[0])
+        neighbours = np.floor(position).astype(int)[:, None] + np.arange(1 - a, a + 1)
+        offset = position[:, None] - neighbours
+        weights = np.sinc(offset) * np.sinc(offset / a)
+        samples = x[np.clip(neighbours, 0, n_orig - 1)]
+        return np.sum(weights * samples, axis=1) / np.sum(weights, axis=1)
+
     def remove_baseline(
         self,
         method: Union[str, BaselineRemovalMethod] = 'cubic_spline',

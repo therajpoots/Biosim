@@ -284,8 +284,9 @@ def bandpower(
     method : str
         Method for PSD estimation: 'welch' or 'periodogram' (default: 'welch').
     nperseg : Optional[int]
-        Length of each segment for Welch's method. By default 256 samples, or more
-        when that is needed to place eight frequency bins across the band.
+        Length of each segment for Welch's method. By default 256 samples or one second,
+        whichever is longer, and more when that is needed to place eight frequency bins
+        across the band.
 
     Returns
     -------
@@ -310,7 +311,7 @@ def bandpower(
 
     if method_clean == 'welch' and len(x) >= 8:
         if nperseg is None:
-            nperseg = max(256, int(np.ceil(8.0 * fs / (fmax - fmin))))
+            nperseg = max(256, int(np.ceil(fs)), int(np.ceil(8.0 * fs / (fmax - fmin))))
         f, psd = sp_signal.welch(x, fs=fs, nperseg=min(nperseg, len(x)))
     else:
         f, psd = sp_signal.periodogram(x, fs=fs)

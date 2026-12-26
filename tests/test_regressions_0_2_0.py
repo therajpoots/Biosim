@@ -29,8 +29,6 @@ from biosignal_simulator.metrics import distortion, snr, spectral
 from biosignal_simulator.signals import ecg as ecg_module
 from biosignal_simulator.signals import eda as eda_module
 from biosignal_simulator.signals import eeg as eeg_module
-from biosignal_simulator.signals import emg as emg_module
-from biosignal_simulator.signals import ppg as ppg_module
 from biosignal_simulator.signals import resp as resp_module
 from biosignal_simulator.utils import validation, visualization
 

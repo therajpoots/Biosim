@@ -214,14 +214,14 @@ class QuantizationNoise(BaseNoiseModel):
                 else:  # 2nd order feedback: 2*e[n-1] - e[n-2]
                     feedback = 2.0 * error_feedback[0] - error_feedback[1]
                     
-                val_dithered = x_scaled[idx] + dither_val[idx] - feedback
+                val = x_scaled[idx] - feedback
                 
                 # Perform rounding quantization step
-                q_val = np.round(val_dithered / delta) * delta
+                q_val = np.round((val + dither_val[idx]) / delta) * delta
                 quantized[idx] = q_val
                 
-                # Compute actual quantization error at this step
-                err_val = q_val - val_dithered
+                # The error that is fed back includes the dither, so it is shaped as well
+                err_val = q_val - val
                 
                 # Shift state arrays
                 if self.noise_shaping_order == 1:
