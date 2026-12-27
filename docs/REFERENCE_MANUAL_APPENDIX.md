@@ -2,7 +2,7 @@
 
 # Appendix A — Code Examples
 
-All examples run as they are; the outputs shown were produced with version 0.2.0.
+All examples run as they are; the outputs shown were produced with version 0.3.0.
 
 ## A.1 Complete 12-Lead ECG Workflow
 
@@ -220,12 +220,12 @@ for start in range(0, len(emg), 2 * window):
 **Output:**
 ```
 Time (s)   RMS (μV)   Median frequency (Hz)
- 0-5      316.8      100.0
-10-15     180.2      92.4
-20-25     159.7      89.9
-30-35     159.8      78.2
+ 0-5      316.6      100.0
+10-15     179.9      92.4
+20-25     159.4      89.9
+30-35     159.5      78.1
 40-45     159.8      74.9
-50-55     160.9      64.9
+50-55     160.9      64.8
 ```
 
 ---

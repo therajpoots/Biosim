@@ -17,7 +17,7 @@ I built BioSignal Simulator (BSS) because I was tired of a recurrent issue in bi
 
 Yes, there are deep learning generators (like GANs and Diffusion models), but they are heavy, slow, require GPUs, and act as black boxes—making it impossible to isolate how a specific frequency component or noise source degrades your DSP pipeline.
 
-BioSignal Simulator is a lightweight, classical DSP toolkit that generates clean physiological signals and contaminates them with highly realistic, parameterized physical noise.
+BioSignal Simulator is a lightweight, classical DSP toolkit that generates clean physiological signals and contaminates them with parameterized noise and artifacts.
 
 GitHub: https://github.com/therajpoots/Biosim
 PyPI: https://pypi.org/project/biosignal-simulator/

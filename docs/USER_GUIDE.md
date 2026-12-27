@@ -70,7 +70,7 @@ print(f"First beats at {[round(beat.r_time, 2) for beat in generator.beat_events
 ```text
 Leads x samples: (12, 5000)
 Leads: ['I', 'II', 'III', 'aVR', 'aVL', 'aVF', 'V1', 'V2', 'V3', 'V4', 'V5', 'V6']
-First beats at [0.22, 1.01, 2.07, 2.76] s
+First beats at [0.22, 1.02, 1.89, 2.33] s
 ```
 
 ---

@@ -117,6 +117,8 @@ Desktop.ini
 !tests/
 !docs/images/
 !docs/images/*.png
+!docs/images/tutorial/
+!docs/images/tutorial/*.png
 !docs/images/*.html
 
 # Release notes

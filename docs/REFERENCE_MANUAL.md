@@ -1,6 +1,6 @@
 # BioSignal Simulator — Complete Reference Manual
 
-> **Version**: 0.2.0 | **Python**: ≥ 3.10 | **License**: MIT
+> **Version**: 0.3.0 | **Python**: ≥ 3.10 | **License**: MIT
 >
 > `pip install biosignal-simulator`
 
@@ -166,7 +166,7 @@ pip install -e ".[dev]"
 
 ```python
 import biosignal_simulator as bss
-print(bss.__version__)         # "0.2.0"
+print(bss.__version__)         # "0.3.0"
 print(bss.list_generators())   # ['ecg', 'eeg', 'emg', 'ppg', 'eda', 'resp']
 ```
 
@@ -329,8 +329,8 @@ ECGConfig(
 | `'wenckebach'` | Second-degree AV Block Mobitz I (progressive PR lengthening) |
 | `'complete_av_block'` | Third-degree AV block (complete P/QRS dissociation) |
 | `'rbbb'` | Right Bundle Branch Block (late R' in V1, wide S in I, V6) |
-| `'lbbb'` | Left Bundle Branch Block (wide QRS, notched R in V6) |
-| `'wpw'` | Wolff-Parkinson-White syndrome (short PR, delta wave) |
+| `'lbbb'` | Left Bundle Branch Block (broad notched R without Q or S in I and V6, opposite T-wave) |
+| `'wpw'` | Wolff-Parkinson-White syndrome (short PR, delta wave that slurs the upstroke of the R-wave) |
 | `'long_qt'` | Long QT Syndrome (prolonged QT, flattened T-wave) |
 | `'stemi'` | ST elevation of the heart vector (0.25 mV unless `st_elevation` is set) |
 | `'ischemia'` | ST depression of the heart vector (-0.15 mV unless `st_elevation` is set) |
@@ -606,7 +606,7 @@ The `'normal'` pattern is a sine wave with a phase-shifted second harmonic of re
 | `'cheyne_stokes'` | Waxing and waning breaths with apneas |
 | `'biot'` | Clusters of breaths separated by apneas |
 | `'kussmaul'` | Deep, labored, rapid breathing |
-| `'apnea'` | Normal breathing with pauses |
+| `'apnea'` | Normal breathing with pauses of 10–30 s |
 
 `resp_rate_hz` sets the rate, except where it contradicts the pattern: tachypnea, hyperventilation and Kussmaul breathing use 25 breaths/min if it is 20 or less, bradypnea and hypoventilation use 8 breaths/min if it is 12 or more.
 
@@ -1820,7 +1820,7 @@ cfg_16 = QuantizationNoiseConfig(n_bits=16, v_range=5.0, dither=False)
 qn_16 = QuantizationNoise(cfg_16)
 
 # 8-bit ADC with dither
-cfg_8 = QuantizationNoiseConfig(n_bits=8, v_range=5.0, dither=True)
+cfg_8 = QuantizationNoiseConfig(n_bits=8, v_range=5.0, dither=True, seed=1)
 qn_8 = QuantizationNoise(cfg_8)
 
 # Generate and apply
@@ -2094,7 +2094,7 @@ rec = mixer.mix()
 
 ### 8.2 NoiseScheduler
 
-`NoiseScheduler` multiplies a noise model by a time-varying envelope. It is a noise model itself and can be used wherever one is expected.
+`NoiseScheduler` gives a noise model an RMS value that changes over time: it brings the noise to unit RMS and multiplies it by a schedule. The levels of the schedule therefore replace the amplitude that is set in the model. It is a noise model itself and can be used wherever one is expected.
 
 | Schedule | Parameters | Level over time |
 |----------|------------|-----------------|
@@ -2402,15 +2402,18 @@ print(f"Spectral SNR: {snr_spec:.2f} dB")
 
 #### `compute_snr_adaptive(noisy, fs, window_s)` → `float`
 
-**Blind SNR estimation** — no clean reference required. The quietest windows of the record are taken as the noise floor. This only works if the signal pauses in between; in a continuous signal such as an ECG with 2-second windows, the estimate is far too low.
+**Blind SNR estimation** — no clean reference required. The noise floor is the variance around a straight line in the quietest tenth of many short windows (0.1 s by default). For white noise on an ECG, a PPG, breathing or EMG bursts, the estimate is within 2 dB of the true value from 0 to 30 dB. EEG and a sustained EMG look like noise themselves and give far too low values. Slow noise is missed: the estimate is about 5 dB too high for pink noise and useless for baseline wander.
 
 ```python
+from biosignal_simulator import ECGConfig, ECGGenerator, GaussianNoise, SignalMixer
 from biosignal_simulator.metrics.snr import compute_snr_adaptive
 
 # Estimate the SNR without access to the clean reference
-estimated_snr = compute_snr_adaptive(rec.noisy, fs=500, window_s=2.0)
+ecg = ECGGenerator(ECGConfig(fs=500, duration_s=10, seed=1))
+white = SignalMixer(ecg, [GaussianNoise(seed=1)], target_snr_db=15.0).mix()
+estimated_snr = compute_snr_adaptive(white.noisy, fs=500)
 print(f"Blind estimated SNR: {estimated_snr:.2f} dB")
-print(f"True SNR:            {rec.snr_db:.2f} dB")
+print(f"True SNR:            {white.snr_db:.2f} dB")
 ```
 
 #### `compute_snr_wavelet(clean, noisy, fs, level)` → `Dict[str, float]`
@@ -2912,7 +2915,7 @@ for method in ['double_median',      # Two median filters of 200 ms and 600 ms
 ```
 uncorrected     : error 0.2000 mV
 double_median   : error 0.0182 mV
-iir_highpass    : error 0.0172 mV
+iir_highpass    : error 0.0164 mV
 cubic_spline    : error 0.0199 mV
 savitzky_golay  : error 0.0094 mV
 linear          : error 0.1962 mV
@@ -3015,7 +3018,7 @@ Each rhythm type changes the sequence of beats or their shape. Records of an ect
 
 | Rhythm | Model |
 |--------|-------|
-| `afib` | RR intervals from a Gamma distribution (shape 2), at least 0.3 s; no P-waves; fibrillatory waves between 4 and 8 Hz with a dominant frequency of 5–7 Hz that differs between records |
+| `afib` | Independent RR intervals from a Gamma distribution with a coefficient of variation of 0.24 (Tateno & Glass 2001), not shorter than 0.3 s or, above 120 BPM, 60% of the mean; no P-waves; fibrillatory waves between 4 and 8 Hz with a dominant frequency of 5–7 Hz that differs between records |
 | `aflutter` | Sawtooth waves at 250–320/min with constant 2:1, 3:1 or 4:1 conduction |
 | `pvc` | About 15% of the sinus beats are followed by a wide, inverted beat without P-wave after 55–72% of the normal interval; full compensatory pause |
 | `pac` | About 12% of the sinus beats are followed by an early narrow beat after 65–82% of the normal interval; the sinus node is reset |
@@ -3024,8 +3027,9 @@ Each rhythm type changes the sequence of beats or their shape. Records of an ect
 | `wenckebach` | Cycles of 3–5 regular P-waves; the PR interval grows by 20–40 ms per beat and the last P-wave of the cycle is not conducted |
 | `av_block` | Mobitz II: constant PR interval, every third beat is not conducted |
 | `complete_av_block` | P-waves at 65–90/min and an independent wide escape rhythm at 25–40/min |
-| `rbbb`, `lbbb` | QRS of at least 130 or 140 ms with late rightward-anterior or notched leftward forces |
-| `wpw` | PR interval of at most 90 ms, delta wave, QRS of at least 110 ms |
+| `rbbb` | QRS of at least 130 ms with late forces to the right and front: R' in V1, wide S in I and V6 |
+| `lbbb` | QRS of at least 140 ms without Q- and S-wave: broad notched R in I, V5 and V6, broad negative complex in V1; T-wave opposite to the QRS |
+| `wpw` | PR interval of at most 90 ms, QRS of at least 110 ms without Q-wave; its upstroke is slurred by the delta wave |
 | `long_qt` | QT interval of 550 ms at rest, broad flat T-wave |
 
 ---
@@ -3050,7 +3054,7 @@ where:
 - `L` — mixing matrix for the spatial correlation (see below)
 - `A` — RMS value in μV (`amplitude_uv`)
 
-The alpha band is centred at `alpha_peak_hz` with a width of ±2 Hz.
+The alpha rhythm is a spectral peak at `alpha_peak_hz` that is 2 Hz wide at half of its power.
 
 **Brain states:** the profile of a state applies to all settings that are left at `None`. Excerpt from `BRAIN_STATE_PROFILES`:
 
@@ -3195,7 +3199,7 @@ Resp(t) = A · normalize( sin(θ(t)) + k · sin(2·θ(t) - π/2) )
 - `k` = `harmonic_k`, which makes the breathing curve asymmetric
 - `ψ(t)` = slow random phase drift (below 0.02 Hz) with the standard deviation `phase_noise_std` in rad
 
-**Other patterns** (`'tachypnea'`, `'bradypnea'`, `'hyperventilation'`, `'hypoventilation'`, `'kussmaul'`, `'cheyne_stokes'`, `'biot'`, `'apnea'`) are rendered breath by breath with individual depth, duration and end-expiratory pause, plus a little measurement noise. The lung volume returns to the resting level after every breath, so breaths and apneas join without steps.
+**Other patterns** (`'tachypnea'`, `'bradypnea'`, `'hyperventilation'`, `'hypoventilation'`, `'kussmaul'`, `'cheyne_stokes'`, `'biot'`, `'apnea'`) are rendered breath by breath with individual depth, duration and end-expiratory pause, plus a little measurement noise. The lung volume returns to the resting level after every breath, so breaths and apneas join without steps. In `'apnea'`, 15% of the cycles are pauses of 10–30 s and at least one breath follows every pause.
 
 ---
 
@@ -3423,7 +3427,7 @@ rec = mixer.mix()
 
 ## 18. Testing
 
-The library includes a test suite with more than 2,000 test cases, which runs on Windows, Linux and macOS with Python 3.10 to 3.14 before every release:
+The library includes a test suite with more than 2,000 test cases, which runs on Windows and Linux with Python 3.10 to 3.14 before every release, and on macOS with the oldest and the newest of these versions. The tests also execute all examples of the README:
 
 ```bash
 cd Biosim
@@ -3452,7 +3456,8 @@ pytest --cov=biosignal_simulator --cov-report=html
 | `test_io*.py` | Round trips of all file formats, damaged files |
 | `test_cli.py` | Command-line interface |
 | `test_public_functions.py`, `test_options_and_limits.py` | All remaining functions and options, compared with theory; limits of every setting |
-| `test_regressions_0_2_0.py` | The defects fixed in version 0.2.0 |
+| `test_regressions_0_2_0.py`, `test_regressions_0_3_0.py` | The defects fixed in versions 0.2.0 and 0.3.0 |
+| `test_readme.py` | The examples of the README, which must show every public function |
 
 ---
 
@@ -3505,6 +3510,8 @@ pytest
 12. **Benedek, M. & Kaernbach, C.** (2010). A continuous measure of phasic electrodermal activity. *J. Neurosci. Methods*, 190(1):80–91.
 
 13. **Wang, Z., et al.** (2004). Image quality assessment: from error visibility to structural similarity. *IEEE Trans. Image Process.*, 13(4):600–612.
+
+14. **Tateno, K. & Glass, L.** (2001). Automatic detection of atrial fibrillation using the coefficient of variation and density histograms of RR and ΔRR intervals. *Med. Biol. Eng. Comput.*, 39(6):664–671.
 
 ---
 
