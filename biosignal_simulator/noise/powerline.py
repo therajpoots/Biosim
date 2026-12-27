@@ -1,7 +1,7 @@
 """
-Advanced Powerline Interference (PLI) and electromagnetic coupling simulator.
+Power-line interference (PLI).
 
-This module provides the `PowerlineNoise` class, which generates high-fidelity line noise
+This module provides the `PowerlineNoise` class, which generates line noise
 interference (commonly 50 Hz or 60 Hz) including harmonics, phase drift, and amplitude modulation.
 
 Physiological and Electrical Context:
@@ -47,7 +47,7 @@ from biosignal_simulator.core.math_utils import normalize_to_rms, slow_fluctuati
 
 class PowerlineNoise(BaseNoiseModel):
     """
-    High-Fidelity Powerline Interference Simulator.
+    Mains interference at 50 or 60 Hz with harmonics and slow fluctuations.
     
     Synthesizes fundamental 50/60 Hz electrical line noise with decaying harmonics,
     power grid frequency fluctuations, amplitude modulation, and channel phase offsets.

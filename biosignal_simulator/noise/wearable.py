@@ -1,7 +1,7 @@
 """
-Advanced Noise Models for Wearable Sensors and Wireless Bio-Telemetry.
+Noise models for wearable sensors and wireless transmission.
 
-This module provides high-fidelity simulations for common wearable recording artifacts:
+This module simulates common artifacts of wearable recordings:
 1. `SensorDetachmentNoise`: Simulates complete sensor fall-off or electrode detachment.
 2. `ElectrodeDisplacementNoise`: Simulates loose contact displacement jumps during movement.
 3. `LightLeakageNoise`: Simulates ambient light leakage interference on optical sensors (PPG).
@@ -51,7 +51,7 @@ from biosignal_simulator.core.config import (
 
 class SensorDetachmentNoise(BaseNoiseModel):
     """
-    Sensor Detachment and Fall-off Simulator.
+    Sensor that falls off: a transient, then a flat line.
     
     Generates a transient voltage offset spike followed by complete signal suppression
     and high-amplitude flatline thermal/amplifier noise.
@@ -174,7 +174,7 @@ class SensorDetachmentNoise(BaseNoiseModel):
 
 class ElectrodeDisplacementNoise(BaseNoiseModel):
     """
-    Electrode Displacement and Loose Contact Noise Simulator.
+    Jumps of the baseline when an electrode shifts.
     
     Generates sudden step changes in DC baseline offset paired with localized high-frequency
     contact friction bursts and step-wise increases in baseline thermal noise levels.
@@ -270,7 +270,7 @@ class ElectrodeDisplacementNoise(BaseNoiseModel):
 
 class LightLeakageNoise(BaseNoiseModel):
     """
-    PPG Ambient Light Leakage Noise Simulator.
+    Ambient light in a PPG sensor.
     
     Generates AC line frequency light flicker (100 Hz or 120 Hz) modulated by
     low-frequency movements (respiration/motion) and slow daylight drift. The phases of
@@ -334,7 +334,7 @@ class LightLeakageNoise(BaseNoiseModel):
 
 class PacketLossNoise(BaseNoiseModel):
     """
-    Wireless Packet Dropout and Transmission Loss Simulator.
+    Lost samples of a wireless link, with four ways to fill the gaps.
     
     Implements a 2-state Markov chain (Gilbert-Elliott model) to simulate burst packet drops.
     Provides Zero-fill, Last-value Hold, Linear, and Cubic Spline recovery algorithms.

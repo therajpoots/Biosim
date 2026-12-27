@@ -44,7 +44,7 @@ from biosignal_simulator.core.config import QuantizationNoiseConfig
 
 class QuantizationNoise(BaseNoiseModel):
     """
-    ADC Quantization, Companding, and Dither Simulator.
+    Analog-to-digital converter with rounding, saturation, companding and dither.
     
     Models uniform quantization with optional saturation, non-uniform logarithmic
     companding (A-law/mu-law), triangular (TPDF) dither, and noise-shaping filters of

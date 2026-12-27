@@ -1,8 +1,7 @@
 """
-High-fidelity Electrodermal Activity (EDA) / Galvanic Skin Response (GSR) simulator.
+Electrodermal activity (EDA) / galvanic skin response (GSR) simulator.
 
-This module provides a physiologically accurate simulation of the skin conductance
-signal, comprising two components:
+This module simulates the skin conductance with two components:
 
 1. **Tonic Component (Skin Conductance Level, SCL)**: The slowly varying baseline of
    skin conductance, reflecting the overall level of sympathetic arousal. It changes
@@ -56,6 +55,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 from scipy import signal as sp_signal
+from scipy.ndimage import median_filter
 
 from biosignal_simulator.core.base import BaseSignal
 from biosignal_simulator.core.config import EDAConfig
@@ -74,7 +74,7 @@ def scr_biexponential(
     tau_decay: float,
 ) -> np.ndarray:
     """
-    Compute the bi-exponential SCR (Skin Conductance Response) impulse response.
+    Skin conductance response with exponential rise and decay.
 
     This is the standard model for a single phasic EDA response to a discrete
     event (stimulus). The SCR rises with time constant tau_rise and decays
@@ -138,7 +138,7 @@ def scr_gaussian_derivative(
     sigma: float,
 ) -> np.ndarray:
     """
-    Compute an SCR using a Gaussian-derivative model.
+    Skin conductance response with a Gaussian shape, faster to compute.
 
     An alternative to the bi-exponential model, this uses a Gaussian-smoothed
     step function. Useful for faster computation when many SCRs are needed.
@@ -183,7 +183,7 @@ def generate_tonic_scl(
     drift_type: str = "random_walk",
 ) -> np.ndarray:
     """
-    Generate the Skin Conductance Level (SCL) tonic component.
+    Generate the tonic level (SCL).
 
     The SCL represents the slowly varying background conductance level.
     `drift_type` selects its course around `scl_amplitude`:
@@ -274,7 +274,7 @@ def generate_phasic_scr(
     use_biexponential: bool = True,
 ) -> np.ndarray:
     """
-    Generate the Skin Conductance Response (SCR) phasic component.
+    Generate the phasic component: one response (SCR) per event.
 
     Superimposes individual SCR impulse responses at each event time.
 
@@ -326,7 +326,7 @@ def decompose_eda(
     eda: np.ndarray, fs: float
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Decompose EDA signal into tonic (SCL) and phasic (SCR) components.
+    Split an EDA signal into the tonic level (SCL) and the phasic responses (SCR).
 
     Uses a simple lowpass filter approach:
     - Tonic: lowpass filtered EDA (cutoff < 0.05 Hz)
@@ -361,7 +361,10 @@ def detect_scr_events(
     min_distance_s: float = 1.0,
 ) -> Dict[str, np.ndarray]:
     """
-    Detect individual SCR events in the phasic EDA component.
+    Detect the single responses (SCR) in the phasic component.
+
+    A response starts with a sudden rise and reaches its peak within 4 s. Slow waves of the
+    skin conductance level rise longer and are not counted.
 
     Parameters
     ----------
@@ -380,29 +383,45 @@ def detect_scr_events(
     -------
     Dict[str, np.ndarray]
         Dictionary with one entry per event:
-        - 'onset_indices': SCR onset indices (lowest point in the 5 s before the peak
-          and after the previous one)
+        - 'onset_indices': SCR onset indices (where the slope reaches half of its
+          maximum before the peak)
         - 'peak_indices': SCR peak indices
         - 'amplitudes': SCR amplitudes from onset to peak (µS)
         - 'rise_times_s': Rise times from onset to peak (seconds)
     """
+    # Spikes of up to 0.1 s are no responses
+    response = median_filter(np.asarray(phasic_scr, dtype=np.float64), size=2 * int(0.1 * fs) + 1, mode="nearest")
+    if fs > 2.5:
+        # Responses are slower than 1 Hz; noise above it would hide their slope
+        sos = sp_signal.butter(2, 1.0, btype="lowpass", fs=fs, output="sos")
+        response = zero_phase_sosfilt(sos, response)
     peaks, _ = sp_signal.find_peaks(
-        phasic_scr,
+        response,
         distance=max(1, int(min_distance_s * fs)),
         prominence=min_amplitude,
     )
 
-    onsets = np.zeros(len(peaks), dtype=int)
+    slope = np.gradient(response) if len(response) > 1 else np.zeros(len(response))
+    onsets = np.full(len(peaks), -1)
     previous_peak = 0
     for i, peak_idx in enumerate(peaks):
-        search_start = max(previous_peak, peak_idx - int(5.0 * fs))
-        # Search backwards from the peak: the last of several equal minima is the onset
-        onsets[i] = peak_idx - np.argmin(phasic_scr[search_start:peak_idx + 1][::-1])
+        start = max(previous_peak, peak_idx - int(4.0 * fs))
+        rise = slope[start:peak_idx + 1]
+        steepest = int(np.argmax(rise))
+        flat = np.flatnonzero(rise[:steepest] < 0.5 * rise[steepest])
+        if len(flat):  # Otherwise the signal was already rising 4 s before the peak
+            onset = start + flat[-1]
+            # In noise a slow wave can look flat for a moment, but it rises just as fast before
+            earlier = max(0, onset - int(fs))
+            slope_before = (response[onset] - response[earlier]) / max(1, onset - earlier)
+            slope_after = (response[peak_idx] - response[onset]) / (peak_idx - onset)
+            if slope_before < 0.5 * slope_after:
+                onsets[i] = onset
         previous_peak = peak_idx
 
-    amplitudes = phasic_scr[peaks] - phasic_scr[onsets]
+    amplitudes = response[peaks] - response[onsets]
     rise_times = (peaks - onsets) / fs
-    is_event = (amplitudes >= min_amplitude) & (rise_times >= min_rise_time_s)
+    is_event = (onsets >= 0) & (amplitudes >= min_amplitude) & (rise_times >= min_rise_time_s)
 
     return {
         "onset_indices": onsets[is_event],
@@ -414,7 +433,7 @@ def detect_scr_events(
 
 def compute_eda_features(eda: np.ndarray, fs: float) -> Dict[str, float]:
     """
-    Compute standard EDA signal features.
+    Compute the level, the response rate and the response amplitude of an EDA signal.
 
     Parameters
     ----------
@@ -464,9 +483,9 @@ def compute_eda_features(eda: np.ndarray, fs: float) -> Dict[str, float]:
 
 class EDAGenerator(BaseSignal):
     """
-    High-fidelity Electrodermal Activity (EDA) / Galvanic Skin Response (GSR) generator.
+    EDA generator: a slow tonic level (SCL) plus random skin conductance responses (SCR).
 
-    Generates physiologically realistic EDA signals comprising:
+    Generates EDA signals comprising:
     - Slow-varying tonic component (Skin Conductance Level, SCL)
     - Event-related phasic components (Skin Conductance Responses, SCR)
     - Thermal regulation drift

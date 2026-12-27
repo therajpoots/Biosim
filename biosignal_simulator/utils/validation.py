@@ -42,7 +42,7 @@ _trapz = getattr(np, 'trapezoid', getattr(np, 'trapz', None))
 
 class ValidationReport:
     """
-    Structured validation report container containing flags, warnings, and extracted physiological metrics.
+    Result of a signal check: passed or not, warnings and measured values.
     """
     def __init__(self, is_valid: bool, warnings: List[str], metrics: Dict[str, Any]):
         self.is_valid = is_valid
@@ -137,7 +137,7 @@ def _find_cycles(x: np.ndarray, fs: float, shortest_s: float, longest_s: float) 
 
 class SignalIntegrityChecker:
     """
-    Utility to evaluate engineering signal quality characteristics of 1-D signals.
+    Checks for technical faults: flat lines, clipping, offset, mains interference, movement.
     """
 
     @staticmethod
@@ -350,7 +350,7 @@ class SignalIntegrityChecker:
 
 class PhysiologicalValidator:
     """
-    Extracts and validates physiological parameters for ECG, EEG, EMG, PPG, EDA, and Respiration signals.
+    Checks for implausible physiological values, one method per signal type.
 
     Each `validate_*` method takes a 1-D signal or an array of shape (channels, samples)
     and returns (warnings, metrics). NaN and infinite samples are interpolated.
@@ -679,7 +679,7 @@ _PHYSIOLOGICAL_VALIDATORS: Dict[str, Callable[[np.ndarray, float], Tuple[List[st
 
 def validate_config(config: Any) -> None:
     """
-    Validate parameter ranges in configuration model schemas.
+    Check the settings of a configuration object.
 
     Raises
     ------
@@ -700,7 +700,7 @@ def validate_config(config: Any) -> None:
 
 def validate_physiological_bounds(signal: np.ndarray, fs: float, signal_type: str) -> Tuple[List[str], Dict[str, Any]]:
     """
-    Perform biological band/feature boundaries validation.
+    Run the physiological check of a signal type given by its name.
 
     Returns
     -------
@@ -718,7 +718,7 @@ def validate_signal(
     powerline_freq: Optional[float] = None
 ) -> ValidationReport:
     """
-    Analyze signal for engineering integrity and physiological feasibility.
+    Check a signal for technical faults and implausible values.
 
     Parameters
     ----------
@@ -831,7 +831,7 @@ def validate_signal(
 
 def generate_validation_report_html(record: "SignalRecord", report: ValidationReport, path: str) -> None:
     """
-    Generate a styled HTML quality validation report.
+    Write the result of a signal check as a web page.
 
     Parameters
     ----------

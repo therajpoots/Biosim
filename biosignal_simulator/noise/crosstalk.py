@@ -1,5 +1,5 @@
 """
-High-fidelity Physiological Crosstalk and Volume Conduction Leakage Simulator.
+Crosstalk: another biosignal that leaks into the recording.
 
 This module provides the `CrosstalkNoise` class, which models the electrical leakage
 of signals between different physiological systems (e.g. cardiac electrical field bleeding
@@ -57,7 +57,7 @@ _MICROVOLTS: Dict[str, float] = {'ecg': 1000.0, 'eeg': 1.0, 'emg': 1.0}
 
 class CrosstalkNoise(BaseNoiseModel):
     """
-    Advanced Physiological Crosstalk and Tissue Conduction Simulator.
+    Leakage of another biosignal, e.g. of an ECG into an EEG.
 
     Synthesizes biopotential leakage from other organs (e.g., ECG on EEG, EMG on ECG)
     using multi-channel coupling matrices and volume conduction lowpass filters.

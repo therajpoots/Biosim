@@ -25,6 +25,7 @@ Mathematical Formulations:
 from typing import Optional, Dict
 import numpy as np
 from scipy import signal as sp_signal
+from scipy.stats import chi2
 from biosignal_simulator.core.math_utils import bandpower, zero_phase_sosfilt
 
 
@@ -44,7 +45,7 @@ def _power_ratio_db(p_signal: float, p_noise: float) -> float:
 
 def compute_snr_wideband(clean: np.ndarray, noisy: np.ndarray, fs: float) -> float:
     """
-    Compute the wideband Signal-to-Noise Ratio (SNR) in decibels (dB).
+    Compute the SNR over all frequencies in dB.
     
     Parameters
     ----------
@@ -71,7 +72,7 @@ def compute_snr_segmental(
     segment_s: float = 1.0
 ) -> np.ndarray:
     """
-    Compute wideband SNR in dB for consecutive non-overlapping windows.
+    Compute the SNR in dB of consecutive windows.
     
     Parameters
     ----------
@@ -123,7 +124,7 @@ def compute_snr_narrowband(
     fmax: float
 ) -> float:
     """
-    Compute SNR restricted to a specific frequency band [fmin, fmax] using bandpass filtering.
+    Compute the SNR of a frequency band with a band-pass filter.
     
     Parameters
     ----------
@@ -174,7 +175,7 @@ def compute_snr_spectral(
     fmax: Optional[float] = None
 ) -> float:
     """
-    Compute SNR in the frequency domain by integrating Power Spectral Densities (PSD).
+    Compute the SNR of a frequency band from the power spectra.
     
     Parameters
     ----------
@@ -213,11 +214,15 @@ def compute_snr_spectral(
     )
 
 
-def compute_snr_adaptive(noisy: np.ndarray, fs: float, window_s: float = 2.0) -> float:
+def compute_snr_adaptive(noisy: np.ndarray, fs: float, window_s: float = 0.1) -> float:
     """
     Estimate the SNR from the noisy signal alone without a clean reference (blind estimation).
     
-    Uses running minimum statistics over a sliding window to isolate the noise floor.
+    The noise floor is the variance around a straight line in the quietest tenth of many
+    short windows. The estimate is right if the signal is flat or smooth in at least a tenth
+    of the windows, e.g. between the heartbeats of an ECG or between the bursts of an EMG,
+    and if the noise is fast compared with the window. Continuous broadband signals such as
+    EEG or a sustained EMG look like noise, and slow noise such as baseline wander like signal.
     
     Parameters
     ----------
@@ -226,57 +231,36 @@ def compute_snr_adaptive(noisy: np.ndarray, fs: float, window_s: float = 2.0) ->
     fs : float
         Sampling frequency in Hz.
     window_s : float
-        Sliding window size in seconds for noise floor tracking. Default is 2.0 s.
+        Length of the windows in seconds, shorter than the pauses of the signal. A window
+        has at least 16 samples. Default is 0.1 s.
         
     Returns
     -------
     float
-        Estimated SNR in dB.
+        Estimated SNR in dB, at least -20 dB.
     """
     if noisy.ndim == 2:
         n_ch = noisy.shape[0]
         results = [compute_snr_adaptive(noisy[c], fs, window_s) for c in range(n_ch)]
         return float(np.mean(results))
         
-    n_samples = len(noisy)
-    win_len = int(np.round(window_s * fs))
-    if win_len <= 10:
-        win_len = 100
-    win_len = min(win_len, n_samples)
-        
-    # Compute running local variance (power profile) of the signal
-    squared = np.square(noisy - np.mean(noisy))
-    kernel = np.ones(win_len) / win_len
-    local_variance = np.convolve(squared, kernel, mode='same')
-    
-    # Trim boundary effects where convolution padded with zeros
-    trim = min(win_len // 2, (n_samples - 1) // 2)
-    if trim > 0:
-        valid_variance = local_variance[trim:-trim]
-    else:
-        valid_variance = local_variance
-        
-    # Noise floor is estimated as the minimum local variance over a sliding block window
-    # representing quiet segments (e.g. diastole in ECG or calm periods in EEG)
-    p_total = np.mean(squared)
-    
-    block_len = win_len * 2
-    n_valid = len(valid_variance)
-    n_blocks = n_valid // block_len
-    if n_blocks > 1:
-        min_vars = []
-        for i in range(n_blocks):
-            start = i * block_len
-            end = min(n_valid, start + block_len)
-            min_vars.append(np.min(valid_variance[start:end]))
-        p_noise_est = np.median(min_vars)
-    else:
-        p_noise_est = np.min(valid_variance)
-        
-    # Bounding checks
-    p_sig_est = p_total - p_noise_est
+    # Half-overlapping windows; the residual around a straight line leaves out slow signal parts
+    length = min(max(16, int(round(window_s * fs))), len(noisy))
+    if length < 4:
+        raise ValueError("At least 4 samples are needed to estimate the SNR.")
+    windows = np.lib.stride_tricks.sliding_window_view(noisy, length)[::max(1, length // 2)]
+    windows = windows - np.mean(windows, axis=1, keepdims=True)
+    line = np.arange(length) - 0.5 * (length - 1)
+    slopes = windows @ line / (line @ line)
+    freedom = length - 2
+    variances = np.sum((windows - np.outer(slopes, line)) ** 2, axis=1) / freedom
+
+    # The variance of short windows scatters. If about half of them are quiet, the lowest tenth of
+    # all is the lowest fifth of the quiet ones, whose expected value corrects the estimate.
+    p_noise_est = np.quantile(variances, 0.1) * freedom / chi2.ppf(0.2, freedom)
+    p_sig_est = np.var(noisy) - p_noise_est
     if p_sig_est <= 0.0:
-        return -20.0  # Assumes extremely noisy state
+        return -20.0  # Nothing stands out from the noise floor
 
     return max(-20.0, _power_ratio_db(p_sig_est, p_noise_est))
 
@@ -288,7 +272,7 @@ def compute_snr_wavelet(
     level: int = 3
 ) -> Dict[str, float]:
     """
-    Evaluate subband SNR at different discrete wavelet decomposition levels.
+    Compute the SNR of every wavelet band.
     
     Implements a pure-NumPy quadrature mirror filter bank (QMF) using Haar wavelets,
     avoiding extra external dependencies.

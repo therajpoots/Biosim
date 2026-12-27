@@ -89,7 +89,7 @@ def plot_record(
     channel: int = 0
 ) -> object:
     """
-    Plot the clean signal, noisy signal, and optionally the individual noise components.
+    Plot the clean signal, the noisy signal and the noise components.
 
     Parameters
     ----------
@@ -145,7 +145,7 @@ def plot_record(
 
 def plot_psd_comparison(signals_dict: Dict[str, np.ndarray], fs: float, fmin: float = 0.1, fmax: float = 100.0) -> object:
     """
-    Overlay PSD of multiple signals on a single plot for comparison.
+    Plot the spectra of several signals together.
 
     Parameters
     ----------
@@ -185,7 +185,7 @@ def plot_psd_comparison(signals_dict: Dict[str, np.ndarray], fs: float, fmin: fl
 
 def plot_noise_characterization(noise_model: Any, n_samples: int, fs: float) -> object:
     """
-    Generate a 4-panel analysis figure for verifying a noise model's mathematical properties.
+    Plot the waveform, distribution, spectrum and autocorrelation of a noise model.
 
     Parameters
     ----------
@@ -328,7 +328,7 @@ def plot_snr_sweep(results: Any) -> object:
 
 def plot_filter_response(b: np.ndarray, a: np.ndarray, fs: float, fmax: Optional[float] = None, title: str = "Filter Response") -> object:
     """
-    Plot magnitude and phase response of a digital filter.
+    Plot the magnitude and phase response of a filter.
 
     Parameters
     ----------
@@ -393,7 +393,7 @@ def _ecg_channel_labels(record: SignalRecord) -> List[str]:
 
 def plot_multi_lead_ecg(record: SignalRecord, lead_format: str = "12-lead") -> object:
     """
-    Render clean and noisy ECG channels on an ECG paper grid.
+    Plot ECG leads on an ECG paper grid.
 
     The small squares are 0.04 s x 0.1 mV and the large ones 0.2 s x 0.5 mV, with the
     proportions of a print with 25 mm/s and 10 mm/mV.
@@ -504,7 +504,7 @@ def plot_multi_lead_ecg(record: SignalRecord, lead_format: str = "12-lead") -> o
 
 def plot_eeg_spectrogram_and_bands(record: SignalRecord) -> object:
     """
-    Renders a joint panel showing raw EEG time-series, spectrogram density, and relative band power.
+    Plot an EEG with its spectrogram and band powers.
 
     The spectrogram and the band powers are those of the clean signal of the first channel.
     """
@@ -587,8 +587,7 @@ def plot_eeg_spectrogram_and_bands(record: SignalRecord) -> object:
 
 def plot_emg_fatigue_indicators(record: SignalRecord, window_size_s: float = 1.0) -> object:
     """
-    Plots the EMG activity profile and tracking indices showing shifts in Mean/Median frequencies
-    as indicators of localized muscle fatigue.
+    Plot the RMS value and the mean and median frequency of an EMG over time.
 
     Muscle fatigue is indicated if the median frequency of the clean signal decreases by at
     least 8% over the record and the trend exceeds the scatter of the windows.
@@ -671,8 +670,7 @@ def plot_emg_fatigue_indicators(record: SignalRecord, window_size_s: float = 1.0
 
 def plot_eda_decomposition(record: SignalRecord) -> object:
     """
-    Renders raw EDA signal side-by-side with separated tonic (Skin Conductance Level)
-    and phasic (Skin Conductance Response) components.
+    Plot an EDA signal with its tonic and phasic components.
 
     The components are estimated from the clean signal of the first channel: the tonic one
     with a zero-phase low-pass filter at 0.05 Hz, the phasic one as the difference.
@@ -1241,7 +1239,7 @@ def _to_js_literal(value: Any) -> str:
 
 def generate_interactive_html_dashboard(record: SignalRecord, path: str) -> None:
     """
-    Generates a standalone interactive HTML dashboard.
+    Write an interactive web page with zoomable charts.
 
     Embeds the entire signal data series, with 7 significant digits, and renders an
     interactive zoomable chart using HTML5 canvas and native JavaScript with drag

@@ -97,7 +97,7 @@ CARDIAC_RHYTHMS = [
 
 
 def print_banner():
-    """Print the platform welcome banner."""
+    """Print the banner of the command line tool."""
     print(ASCII_BANNER)
 
 
@@ -182,7 +182,7 @@ def _mix(generator: Any, noise_models: List[Any], target_snr_db: Optional[float]
 
 
 def prompt_user(text: str, default: Any, val_type: type = str, choices: Optional[List[Any]] = None) -> Any:
-    """Prompt user for input in interactive mode with type checking and validation."""
+    """Ask for a value in the wizard and check it."""
     choice_str = f" ({'/'.join(map(str, choices))})" if choices else ""
     default_str = f" [default: {default}]" if default is not None else ""
 
@@ -220,7 +220,7 @@ def prompt_user(text: str, default: Any, val_type: type = str, choices: Optional
 
 class CliCommandSuite:
     """
-    Subcommand execution mapping handler.
+    The subcommands of the command line tool.
     """
 
     @staticmethod
@@ -447,7 +447,7 @@ class CliCommandSuite:
         print("\nSweep summary results:")
         print("".join(f"{name:>17}" for name in columns))
         for row in rows:
-            print("".join(f"{cell:>17.6g}" if isinstance(cell, (int, float)) else f"{cell!s:>17}" for cell in row))
+            print("".join(f"{round(cell, 9):>17.6g}" if isinstance(cell, (int, float)) else f"{cell!s:>17}" for cell in row))
         print()
 
     @staticmethod
@@ -679,7 +679,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> None:
     """
-    CLI subcommands routing and parsing entryway.
+    Entry point of the command `biosignal-sim`.
 
     Parameters
     ----------

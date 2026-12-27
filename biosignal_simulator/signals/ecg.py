@@ -1,9 +1,9 @@
 """
-High-fidelity Electrocardiogram (ECG) and Vectorcardiogram (VCG) simulator.
+Electrocardiogram (ECG) and vectorcardiogram (VCG) simulator.
 
-This module provides a comprehensive, physiologically accurate simulation of cardiac
-electrical activity, based on the Vectorcardiogram (VCG) dipole model and its projection
-to standard clinical 12-lead ECG using the Dower Transformation Matrix.
+This module simulates the electrical activity of the heart with a simplified model: a
+vectorcardiogram (VCG) made of Gaussian waves and its projection to the standard clinical
+12-lead ECG using the Dower Transformation Matrix.
 
 Physiological Basis
 -------------------
@@ -44,7 +44,7 @@ Arrhythmias and Pathologies Supported
 - Second-Degree AV Block Mobitz II: fixed PR, sudden dropped QRS (every Nth beat)
 - Third-Degree Complete AV Block: complete P/QRS dissociation, ventricular escape rhythm
 - Right Bundle Branch Block (RBBB): late R' in V1, wide S in I and V6
-- Left Bundle Branch Block (LBBB): wide QRS, notched R in V6, deep S in V1
+- Left Bundle Branch Block (LBBB): wide QRS, notched R in V6, opposite T-wave
 - Wolff-Parkinson-White (WPW): short PR, delta wave, widened QRS
 - Long QT Syndrome: prolonged QT interval, flattened T-wave
 - ST-Elevation Myocardial Infarction (STEMI): ST elevation in territory leads
@@ -83,7 +83,7 @@ from biosignal_simulator.core.math_utils import filter_white_noise, zero_phase_s
 # ──────────────────────────────────────────────────────────────────────────────
 
 class ECGRhythm(str, Enum):
-    """Enumeration of supported ECG rhythm types."""
+    """The supported ECG rhythms."""
     NORMAL = "normal"
     BRADYCARDIA = "bradycardia"
     TACHYCARDIA = "tachycardia"
@@ -105,7 +105,7 @@ class ECGRhythm(str, Enum):
 
 
 class ECGLeadType(str, Enum):
-    """Supported ECG lead output configurations."""
+    """The supported lead configurations."""
     SINGLE = "single"
     VCG = "vcg"
     TWELVE_LEAD = "12lead"
@@ -118,7 +118,7 @@ class ECGLeadType(str, Enum):
 @dataclass
 class BeatEvent:
     """
-    Container for a single cardiac beat event and its associated metadata.
+    One heartbeat: time, type, intervals and shape flags.
 
     Attributes
     ----------
@@ -155,7 +155,7 @@ class BeatEvent:
 @dataclass
 class VCGWaveComponents:
     """
-    Container for 3D VCG direction vectors and amplitudes for each cardiac wave.
+    Direction, size, width and timing of the P, Q, R, S and T waves of the heart vector.
 
     Attributes
     ----------
@@ -421,12 +421,16 @@ def _lognormal_rr(rng: np.random.Generator, mean_rr: float, hrv_std: float) -> f
     return float(rng.lognormal(mean=mu_ln, sigma=sigma_ln))
 
 
+# Coefficient of variation of the RR intervals in atrial fibrillation (Tateno and Glass 2001)
+AFIB_RR_VARIATION = 0.24
+
+
 def _afib_rr_interval(rng: np.random.Generator, mean_rr: float) -> float:
     """
-    Sample an RR interval for Atrial Fibrillation — extreme irregularity.
+    Sample an RR interval for Atrial Fibrillation.
 
-    AFib is characterized by very high RR variability. We model this using a
-    Gamma distribution with shape 2, i.e. a coefficient of variation of 0.71.
+    The intervals are independent of each other and follow a Gamma distribution, which
+    is skewed towards long intervals, with a coefficient of variation of 0.24.
 
     Parameters
     ----------
@@ -440,9 +444,9 @@ def _afib_rr_interval(rng: np.random.Generator, mean_rr: float) -> float:
     float
         Sampled RR interval in seconds.
     """
-    k = 2.0
-    theta = mean_rr / k
-    return float(rng.gamma(shape=k, scale=theta))
+    shape = 1.0 / AFIB_RR_VARIATION ** 2
+    rr = float(rng.gamma(shape=shape, scale=mean_rr / shape))
+    return max(min(0.3, 0.6 * mean_rr), rr)  # Refractory period of the AV node
 
 
 def _flutter_rr_interval(
@@ -525,7 +529,7 @@ def calculate_axis_from_vcg(vcg: np.ndarray, t: np.ndarray) -> Dict[str, float]:
 
 def detect_r_peaks(ecg_lead: np.ndarray, fs: float, min_rr_s: float = 0.2) -> np.ndarray:
     """
-    Simple Pan-Tompkins inspired beat detector for a single ECG lead.
+    Detect the R-peaks of an ECG lead (simple detector after Pan and Tompkins).
 
     This implements a lightweight version suitable for synthetic ECG evaluation:
     1. Bandpass filter (5-15 Hz)
@@ -597,7 +601,7 @@ def detect_r_peaks(ecg_lead: np.ndarray, fs: float, min_rr_s: float = 0.2) -> np
 
 def compute_hrv_metrics(r_peaks: np.ndarray, fs: float) -> Dict[str, float]:
     """
-    Compute standard HRV time-domain metrics from detected R-peak indices.
+    Compute the heart rate and time-domain HRV metrics from R-peak positions.
 
     Parameters
     ----------
@@ -716,7 +720,8 @@ def vcg_loop_area(vcg: np.ndarray, plane: str = "frontal") -> float:
     vcg : np.ndarray
         Shape (3, n_samples) VCG array.
     plane : str
-        Plane to project onto: 'frontal' (X-Y), 'sagittal' (Y-Z), 'transverse' (X-Z).
+        Plane to project onto: 'frontal' (X-Y), 'sagittal' (Y-Z) or 'horizontal' (X-Z,
+        also called 'transverse').
 
     Returns
     -------
@@ -727,10 +732,10 @@ def vcg_loop_area(vcg: np.ndarray, plane: str = "frontal") -> float:
         x, y = vcg[0], vcg[1]   # X (left-right), Y (up-down)
     elif plane == "sagittal":
         x, y = vcg[1], vcg[2]   # Y (up-down), Z (front-back)
-    elif plane == "transverse":
+    elif plane in ("horizontal", "transverse"):
         x, y = vcg[0], vcg[2]   # X (left-right), Z (front-back)
     else:
-        raise ValueError(f"Unknown VCG plane: {plane!r}. Use 'frontal', 'sagittal', 'transverse'.")
+        raise ValueError(f"Unknown VCG plane: {plane!r}. Use 'frontal', 'sagittal' or 'horizontal'.")
 
     # Shoelace formula for polygon area
     area = 0.5 * np.abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
@@ -743,7 +748,7 @@ def vcg_loop_area(vcg: np.ndarray, plane: str = "frontal") -> float:
 
 class BeatEventGenerator:
     """
-    Generate sequences of cardiac beat events for a given rhythm type and duration.
+    Generator for the sequence of beats of a rhythm.
 
     This class handles all timing logic: RR interval generation, PR interval
     adaptation, QRS morphology parameters, beat type flags (PVC, PAC, dropped),
@@ -962,11 +967,10 @@ class BeatEventGenerator:
 
     def _generate_afib(self) -> List[BeatEvent]:
         """
-        Atrial Fibrillation: no P-waves, highly irregular RR intervals.
+        Atrial Fibrillation: no P-waves, irregular RR intervals.
 
-        RR intervals follow a Gamma distribution, limited to at least 0.3 s, with a
-        coefficient of variation of about 0.6-0.7. F-waves (fibrillatory baseline) are
-        generated separately in the main generator and superimposed on the VCG.
+        The f-waves (fibrillatory baseline) are generated separately in the main generator
+        and superimposed on the VCG.
         """
         events: List[BeatEvent] = []
         curr_t = self._mean_rr * 0.3
@@ -980,7 +984,7 @@ class BeatEventGenerator:
                 p_amplitude_scale=0.0,
                 has_p_wave=False,
             ))
-            curr_t += max(0.30, rr)
+            curr_t += rr
 
         return events
 
@@ -1172,14 +1176,14 @@ class BeatEventGenerator:
 
 class ECGGenerator(BaseSignal):
     """
-    High-fidelity 3D VCG-projected 12-Lead Electrocardiogram generator.
+    ECG generator: a heart vector (VCG) made of Gaussian waves, projected to up to 12 leads.
 
     This generator models cardiac electrical activity as a 3D dipole vector
     trajectory (Vectorcardiogram) and projects it to any combination of the
     12 standard clinical ECG leads using the Dower transformation matrix.
 
-    It supports a comprehensive range of cardiac rhythms, arrhythmias, and
-    conduction abnormalities with physiologically accurate morphology.
+    It supports normal rhythms, arrhythmias, conduction disorders and changes of the
+    ST segment.
 
     Parameters
     ----------
@@ -1400,7 +1404,7 @@ class ECGGenerator(BaseSignal):
 
             # ── Delta wave (WPW pre-excitation) ──────────────────────────────
             if event.has_delta_wave:
-                delta_center = r_t - event.qrs_width * 0.5
+                delta_center = r_t - event.qrs_width * 0.35  # Runs into the R-wave: slurred upstroke
                 delta_amp = comp.amp_R * 0.18
                 delta_sigma = event.qrs_width * 0.15
                 _add_vcg_wave(vcg, t, delta_center, delta_sigma, delta_amp, comp.v_R)
@@ -1433,7 +1437,8 @@ class ECGGenerator(BaseSignal):
         Beat-type specific QRS morphology:
         - PVC/VTach: inverted, very wide, discordant QRS
         - Escape: wide upright QRS (bundle of His escape)
-        - Normal/PAC/LBBB/RBBB: standard QRS with width scaling
+        - LBBB, WPW: no Q-wave, because the septum is not activated first; LBBB without S-wave
+        - Normal/PAC/RBBB: standard QRS with width scaling
 
         Parameters
         ----------
@@ -1480,10 +1485,11 @@ class ECGGenerator(BaseSignal):
             r_sigma = comp.sigma_R * width_scale
             s_sigma = comp.sigma_S * width_scale
 
-            if rhythm != "lbbb":  # No initial septal forces in left bundle branch block
+            if rhythm not in {"lbbb", "wpw"}:
                 _add_vcg_wave(vcg, t, r_t + comp.dt_Q, q_sigma, comp.amp_Q, comp.v_Q)
             _add_vcg_wave(vcg, t, r_t, r_sigma, comp.amp_R, comp.v_R)
-            _add_vcg_wave(vcg, t, r_t + comp.dt_S * width_scale, s_sigma, comp.amp_S, comp.v_S)
+            if rhythm != "lbbb":
+                _add_vcg_wave(vcg, t, r_t + comp.dt_S * width_scale, s_sigma, comp.amp_S, comp.v_S)
 
     def _add_t_wave_to_vcg(
         self,
@@ -1498,7 +1504,7 @@ class ECGGenerator(BaseSignal):
         """
         Add T-wave component to the VCG for a single beat.
 
-        T-wave timing is linked to the QT interval. For PVC/VTach beats,
+        T-wave timing is linked to the QT interval. For PVC/VTach beats and LBBB,
         the T-wave is discordant (opposite polarity to QRS).
 
         Parameters
@@ -1529,6 +1535,10 @@ class ECGGenerator(BaseSignal):
             # Idioventricular: discordant T
             t_amp = -comp.amp_T * 0.8
             t_sigma = comp.sigma_T * 1.4
+        elif rhythm == "lbbb":
+            # Late activation of the left ventricle reverses its recovery
+            t_amp = -comp.amp_T * 0.8
+            t_sigma = comp.sigma_T * 1.2
         elif rhythm == "long_qt":
             # Flattened T-wave, very prolonged
             t_amp = comp.amp_T * 0.45
@@ -1650,7 +1660,7 @@ class ECGGenerator(BaseSignal):
         changes the direction of the terminal QRS forces in the VCG:
 
         - RBBB: late rightward and anterior forces (v_R' component in V1)
-        - LBBB: notched R in lateral leads, deep S in V1
+        - LBBB: second peak of a broad, notched R in the lateral leads, broad QS in V1
 
         Parameters
         ----------
@@ -1690,12 +1700,12 @@ class ECGGenerator(BaseSignal):
                 _add_vcg_wave(vcg, t, r_prime_center, r_prime_sigma, r_prime_amp, v_r_prime)
 
             elif rhythm == "lbbb":
-                # LBBB: Notch the R wave in lateral direction + slow initial forces
-                # The normal early septal Q is absent; all forces go left and backward
+                # LBBB: the left ventricle follows late, so the forces keep pointing to the
+                # left and back and the R-wave gets a second peak after a notch
                 v_notch = np.array([0.63251, 0.40339, 0.35])  # Leftward, posterior
-                notch_center = r_t + 0.04 * width_scale
-                notch_sigma = comp.sigma_R * 0.8
-                notch_amp = comp.amp_R * 0.40
+                notch_center = r_t + 0.0255 * width_scale
+                notch_sigma = comp.sigma_R * width_scale
+                notch_amp = comp.amp_R * 0.75
                 _add_vcg_wave(vcg, t, notch_center, notch_sigma, notch_amp, v_notch)
 
         return vcg
@@ -1888,7 +1898,7 @@ class ECGGenerator(BaseSignal):
 
     def summary(self) -> Dict[str, Any]:
         """
-        Return a comprehensive summary of the ECG generator configuration.
+        Return a summary of the ECG generator configuration.
 
         Returns
         -------
@@ -1926,7 +1936,7 @@ def make_normal_sinus(
     seed: Optional[int] = None,
 ) -> np.ndarray:
     """
-    Convenience function: generate a normal sinus rhythm ECG.
+    Generate an ECG with normal sinus rhythm.
 
     Parameters
     ----------
@@ -1971,7 +1981,7 @@ def make_afib(
     seed: Optional[int] = None,
 ) -> np.ndarray:
     """
-    Convenience function: generate an Atrial Fibrillation ECG.
+    Generate an ECG with atrial fibrillation.
 
     Parameters
     ----------
@@ -2015,7 +2025,7 @@ def make_vtach(
     seed: Optional[int] = None,
 ) -> np.ndarray:
     """
-    Convenience function: generate a Ventricular Tachycardia ECG.
+    Generate an ECG with ventricular tachycardia.
 
     Parameters
     ----------
@@ -2051,7 +2061,7 @@ def make_vfib(
     seed: Optional[int] = None,
 ) -> np.ndarray:
     """
-    Convenience function: generate a Ventricular Fibrillation ECG.
+    Generate an ECG with ventricular fibrillation.
 
     Parameters
     ----------
@@ -2088,7 +2098,7 @@ def make_stemi(
     seed: Optional[int] = None,
 ) -> np.ndarray:
     """
-    Convenience function: generate an ST-Elevation MI (STEMI) ECG.
+    Generate an ECG with ST elevation (STEMI).
 
     Parameters
     ----------
@@ -2129,7 +2139,7 @@ def make_complete_av_block(
     seed: Optional[int] = None,
 ) -> np.ndarray:
     """
-    Convenience function: generate a Third-Degree (Complete) AV Block ECG.
+    Generate an ECG with third-degree (complete) AV block.
 
     Parameters
     ----------
@@ -2165,7 +2175,7 @@ def make_wenckebach(
     seed: Optional[int] = None,
 ) -> np.ndarray:
     """
-    Convenience function: generate a Wenckebach (Mobitz I) AV Block ECG.
+    Generate an ECG with Wenckebach (Mobitz I) AV block.
 
     Parameters
     ----------
@@ -2202,7 +2212,7 @@ def make_lbbb(
     seed: Optional[int] = None,
 ) -> np.ndarray:
     """
-    Convenience function: generate a Left Bundle Branch Block (LBBB) ECG.
+    Generate an ECG with left bundle branch block (LBBB).
 
     Parameters
     ----------
@@ -2241,7 +2251,7 @@ def make_rbbb(
     seed: Optional[int] = None,
 ) -> np.ndarray:
     """
-    Convenience function: generate a Right Bundle Branch Block (RBBB) ECG.
+    Generate an ECG with right bundle branch block (RBBB).
 
     Parameters
     ----------
@@ -2282,7 +2292,7 @@ def batch_generate_rhythms(
     seed: Optional[int] = None,
 ) -> Dict[str, np.ndarray]:
     """
-    Generate ECG signals for a list of rhythm types and return as a dictionary.
+    Generate one ECG for every rhythm of a list and return them as a dictionary.
 
     Parameters
     ----------
@@ -2336,7 +2346,7 @@ def interpolate_vcg_to_frank(
     ecg_12: np.ndarray, fs: float
 ) -> np.ndarray:
     """
-    Estimate the Frank VCG from 12-lead ECG using the inverse Dower matrix.
+    Estimate the heart vector (Frank VCG) from 12 leads with the inverse Dower matrix.
 
     The inverse Dower transformation allows reconstruction of approximate
     Frank lead X, Y, Z signals from standard 12-lead ECG.
@@ -2409,7 +2419,7 @@ def segment_ecg_beats(
     post_r_ms: float = 400.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Segment an ECG lead into individual beat templates aligned at the R-peak.
+    Cut an ECG lead into single beats aligned at the R-peak.
 
     Parameters
     ----------
@@ -2488,7 +2498,7 @@ def average_beat_template(
 
 def classify_rhythm_from_hrv(hrv_metrics: Dict[str, float]) -> str:
     """
-    Perform simple rule-based rhythm classification from HRV metrics.
+    Classify the rhythm from HRV metrics with simple rules.
 
     This is a heuristic classifier, not a clinical-grade diagnostic tool.
 

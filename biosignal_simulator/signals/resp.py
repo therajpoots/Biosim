@@ -1,9 +1,8 @@
 """
-High-fidelity Respiratory (Breathing) signal simulator.
+Respiration (breathing) simulator.
 
-This module provides a comprehensive, physiologically accurate simulation of
-respiratory airflow, thoracic movement, or chest impedance signals as recorded
-by spirometers, chest belts (RIP bands), or bioimpedance systems.
+This module simulates respiratory airflow, thoracic movement, or chest impedance
+signals as recorded by spirometers, chest belts (RIP bands), or bioimpedance systems.
 
 Physiological Basis
 -------------------
@@ -74,7 +73,7 @@ from biosignal_simulator.utils.validation import validate_config
 # ──────────────────────────────────────────────────────────────────────────────
 
 class BreathingPattern(str, Enum):
-    """Supported respiratory pattern names."""
+    """The supported breathing patterns."""
     EUPNEA = "eupnea"
     NORMAL = "normal"
     TACHYPNEA = "tachypnea"
@@ -90,7 +89,7 @@ class BreathingPattern(str, Enum):
 @dataclass
 class RespBreath:
     """
-    Parameters for a single breath event.
+    One breath: start, duration, share of inspiration, depth and pause.
 
     Attributes
     ----------
@@ -128,7 +127,7 @@ def generate_single_breath_template(
     waveform_type: str = "harmonic",
 ) -> np.ndarray:
     """
-    Compute a single breath waveform using the specified template.
+    Generate the waveform of one breath.
 
     Parameters
     ----------
@@ -235,7 +234,7 @@ def generate_single_breath_template(
 
 class BreathCycleGenerator:
     """
-    Generator for respiratory breath cycle sequences.
+    Generator for the sequence of breaths of a pattern.
 
     Produces sequences of breath events (onset, duration, amplitude) for
     different respiratory patterns. Handles inter-breath variability,
@@ -563,16 +562,22 @@ class BreathCycleGenerator:
         breaths : List[RespBreath]
             Existing breath event list.
         apnea_rate : float
-            Fraction of breath cycles replaced by apneas. Default: 0.05.
+            Fraction of breath cycles replaced by apneas of 10 to 30 s. Default: 0.05.
+            At least one breath follows every apnea, so the fraction is at most 0.5.
 
         Returns
         -------
         List[RespBreath]
             Modified breath events with apneas inserted.
         """
+        # Only a cycle after a breath can become an apnea; this probability gives the
+        # requested fraction of all cycles
+        probability = apnea_rate / (1.0 - apnea_rate) if apnea_rate < 0.5 else 1.0
         onset = breaths[0].onset_s if breaths else 0.0
+        after_apnea = False
         for breath in breaths:
-            if self.rng.random() < apnea_rate:
+            after_apnea = not after_apnea and self.rng.random() < probability
+            if after_apnea:
                 # Apnea: no airflow for a prolonged period
                 breath.amplitude = 0.0
                 breath.cycle_duration_s = self.rng.uniform(10.0, 30.0)
@@ -587,9 +592,31 @@ class BreathCycleGenerator:
 # Respiratory Signal Analysis
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _breath_amplitudes(resp: np.ndarray, fs: float) -> np.ndarray:
+    """Peak-to-trough amplitude of every breath, averaged over its rise and its fall."""
+    movement = np.asarray(resp, dtype=np.float64)
+    if fs > 5.0:
+        # Breathing is slower than 2 Hz; faster ripples of the signal are not breaths
+        sos = sp_signal.butter(2, 2.0, btype="lowpass", fs=fs, output="sos")
+        movement = zero_phase_sosfilt(sos, movement)
+
+    low, high = np.percentile(movement, [1.0, 99.0])
+    peaks, _ = sp_signal.find_peaks(
+        movement, distance=max(1, int(0.5 * fs)), prominence=max(0.1 * (high - low), 1e-12)
+    )
+    if len(peaks) < 2:
+        return np.array([np.ptp(movement)])
+
+    troughs = np.array([np.min(movement[a:b]) for a, b in zip(peaks[:-1], peaks[1:])])
+    # The record may start or end within a breath, so its first and last breath have one side only
+    before = np.concatenate((troughs[:1], troughs))
+    after = np.concatenate((troughs, troughs[-1:]))
+    return movement[peaks] - 0.5 * (before + after)
+
+
 def compute_respiratory_features(resp: np.ndarray, fs: float) -> Dict[str, float]:
     """
-    Compute respiratory signal features.
+    Compute the rate, depth and regularity of breathing.
 
     Parameters
     ----------
@@ -604,8 +631,8 @@ def compute_respiratory_features(resp: np.ndarray, fs: float) -> Dict[str, float
         Feature dictionary containing:
         - 'dominant_freq_hz': Dominant respiratory frequency from PSD
         - 'resp_rate_bpm': Estimated respiratory rate in breaths/min
-        - 'mean_amplitude': Mean peak-to-trough amplitude
-        - 'amplitude_cv': Coefficient of variation of breath amplitude
+        - 'mean_amplitude': Mean peak-to-trough amplitude of the breaths
+        - 'amplitude_cv': Coefficient of variation of the breath amplitudes
         - 'spectral_entropy': Entropy of PSD
         - 'ie_ratio_estimate': Rough I:E ratio, the time above zero relative to the
           time below zero
@@ -627,20 +654,10 @@ def compute_respiratory_features(resp: np.ndarray, fs: float) -> Dict[str, float
             if curvature < 0.0:
                 dom_freq += float(0.5 * (left - right) / curvature * (freqs[1] - freqs[0]))
 
-    # Peak detection
-    min_dist = max(1, int(0.5 * fs))
-    prominence = max(0.05 * np.std(resp), 1e-12)
-    peaks, _ = sp_signal.find_peaks(resp, distance=min_dist, prominence=prominence)
-    troughs, _ = sp_signal.find_peaks(-resp, distance=min_dist, prominence=prominence)
-
-    if len(peaks) > 1 and len(troughs) > 0:
-        peak_amps = resp[peaks]
-        trough_amps = resp[troughs]
-        mean_amp = float(np.mean(peak_amps) - np.mean(trough_amps))
-        amp_cv = float(np.std(peak_amps) / max(np.mean(peak_amps), 1e-12))
-    else:
-        mean_amp = float(np.max(resp) - np.min(resp))
-        amp_cv = 0.0
+    # Depth of the single breaths
+    amplitudes = _breath_amplitudes(resp, fs)
+    mean_amp = float(np.mean(amplitudes))
+    amp_cv = float(np.std(amplitudes) / mean_amp) if mean_amp > 0.0 else 0.0
 
     # Spectral entropy
     _, psd = sp_signal.welch(resp, fs=fs, nperseg=min(512, max(8, n // 4), n))
@@ -670,7 +687,7 @@ def detect_apnea_events(
     amplitude_threshold: float = 0.1,
 ) -> List[Dict[str, float]]:
     """
-    Detect apnea events in a respiratory signal.
+    Detect breathing pauses.
 
     The breathing movement is measured as the standard deviation in a sliding 4 s
     window, so the detection does not depend on the offset of the signal.
@@ -730,9 +747,9 @@ def detect_apnea_events(
 
 class RespGenerator(BaseSignal):
     """
-    High-fidelity respiratory signal generator.
+    Respiration generator: normal breathing and eight other patterns.
 
-    Generates realistic breathing waveforms for multiple respiratory patterns
+    Generates breathing waveforms for multiple respiratory patterns
     including normal eupnea, pathological rhythms (Cheyne-Stokes, Biot),
     and exercise/hyperventilation states.
 
@@ -877,7 +894,7 @@ class RespGenerator(BaseSignal):
             breaths = cycle_gen.generate_hyperventilation()
         elif pattern == "apnea":
             breaths = cycle_gen.generate_eupnea()
-            breaths = cycle_gen.generate_apnea_events(breaths, apnea_rate=0.30)
+            breaths = cycle_gen.generate_apnea_events(breaths, apnea_rate=0.15)
         else:
             raise ValueError(f"Unknown breathing pattern '{pattern}'.")
 
@@ -1057,7 +1074,7 @@ def make_resp_normal(
     seed: Optional[int] = None,
 ) -> np.ndarray:
     """
-    Generate a normal respiratory signal.
+    Generate normal breathing.
 
     Parameters
     ----------
@@ -1088,7 +1105,7 @@ def make_resp_cheyne_stokes(
     seed: Optional[int] = None,
 ) -> np.ndarray:
     """
-    Generate a Cheyne-Stokes respiratory pattern.
+    Generate Cheyne-Stokes breathing.
 
     Parameters
     ----------
@@ -1120,7 +1137,7 @@ def make_resp_hyperventilation(
     seed: Optional[int] = None,
 ) -> np.ndarray:
     """
-    Generate a hyperventilation respiratory signal.
+    Generate hyperventilation.
 
     Parameters
     ----------
@@ -1153,7 +1170,7 @@ def batch_generate_resp_patterns(
     seed: Optional[int] = None,
 ) -> Dict[str, np.ndarray]:
     """
-    Generate respiratory signals for multiple patterns.
+    Generate one signal for every breathing pattern of a list.
 
     Parameters
     ----------

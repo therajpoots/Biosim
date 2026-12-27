@@ -42,7 +42,7 @@ from biosignal_simulator.core.config import ImpulseNoiseConfig
 
 class ImpulseNoise(BaseNoiseModel):
     """
-    Impulsive and Transient Spike Noise Generator.
+    Random spikes with heavy-tailed amplitudes.
     
     Synthesizes Poisson-distributed pulse spikes with heavy-tailed (Pareto) amplitudes,
     polarities (positive, negative, bipolar), pulse shapes (Dirac, Gaussian, Double-Exponential,

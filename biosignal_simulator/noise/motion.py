@@ -49,7 +49,7 @@ from biosignal_simulator.core.math_utils import filter_white_noise, normalize_to
 
 class MotionArtifact(BaseNoiseModel):
     """
-    Comprehensive Motion Artifact Simulator.
+    Motion artifacts: slow movement, impacts and cable noise.
     
     Synthesizes multi-component movement artifacts: low-frequency skin deformation shifts,
     Poisson-triggered deceleration impact transients, and triboelectric high-frequency cable bursts.

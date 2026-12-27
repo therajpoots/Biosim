@@ -30,7 +30,7 @@ from biosignal_simulator.core.base import BaseNoiseModel
 from biosignal_simulator.core.math_utils import normalize_to_rms
 
 class BaseSchedule(ABC):
-    """Abstract Base Class for all parameter scheduling envelopes."""
+    """Base class of all schedules, i.e. of levels that change over time."""
     
     @abstractmethod
     def get_envelope(self, t: np.ndarray) -> np.ndarray:
@@ -83,7 +83,7 @@ class BaseSchedule(ABC):
 
 class StepSchedule(BaseSchedule):
     """
-    Step Schedule representing piece-wise constant parameter levels.
+    Level that changes in steps.
     
     Useful for simulating sudden appliance activation or state change noise.
     """
@@ -128,7 +128,7 @@ class StepSchedule(BaseSchedule):
 
 class RampSchedule(BaseSchedule):
     """
-    Ramp Schedule representing piece-wise linear interpolation between control points.
+    Level that changes linearly between control points.
     
     Useful for simulating gradual drift or sensor warming trends.
     """
@@ -167,7 +167,7 @@ class RampSchedule(BaseSchedule):
 
 class PeriodicSchedule(BaseSchedule):
     """
-    Periodic Schedule modulating parameters sinusoidally.
+    Level that oscillates sinusoidally.
     
     Useful for simulating cyclic respiration baseline changes or thermal cycles.
     """
@@ -213,7 +213,7 @@ class PeriodicSchedule(BaseSchedule):
 
 class SigmoidSchedule(BaseSchedule):
     """
-    Sigmoid (Logistic) transition schedule.
+    Smooth transition between two levels.
     
     Provides a smooth, continuous transition between two parameter levels.
     """
@@ -253,7 +253,7 @@ class SigmoidSchedule(BaseSchedule):
 
 class StochasticSchedule(BaseSchedule):
     """
-    Stochastic parameter schedule based on integrated Brownian walk.
+    Level that follows a random walk.
 
     Simulates random fluctuations in noise parameters over time. One schedule object
     always returns the same walk; create another one for a new realisation.
@@ -274,7 +274,9 @@ class StochasticSchedule(BaseSchedule):
         initial_level : float
             Starting parameter value.
         step_std : float
-            Standard deviation of the random walk steps from sample to sample.
+            Standard deviation of the random walk steps from sample to sample. After n samples
+            the level varies by step_std * sqrt(n), so a higher sampling rate needs a smaller
+            value for the same course.
         seed : Optional[int]
             Random seed for walk reproducibility.
         allow_negative : Optional[bool]
@@ -309,7 +311,7 @@ class StochasticSchedule(BaseSchedule):
 
 class CompositeSchedule(BaseSchedule):
     """
-    Composite schedule combining two schedules (or a schedule and a float).
+    Combination of two schedules, or of a schedule and a number.
     
     Supports addition, multiplication, min, and max combinations.
     """
@@ -364,7 +366,10 @@ class CompositeSchedule(BaseSchedule):
 
 class NoiseScheduler(BaseNoiseModel):
     """
-    Noise model wrapper that modulates noise amplitude using a Schedule envelope.
+    Noise model whose RMS value follows a schedule.
+
+    The noise of the underlying model is brought to unit RMS and multiplied by the schedule,
+    so the levels of the schedule replace the amplitude that is set in the model.
     """
     
     def __init__(self, noise_model: BaseNoiseModel, schedule: BaseSchedule, seed: Optional[int] = None):

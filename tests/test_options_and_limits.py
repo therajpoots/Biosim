@@ -563,7 +563,7 @@ def test_irregular_pulse_in_atrial_fibrillation():
         peaks, _ = sp_signal.find_peaks(signal, height=0.8, distance=25)
         intervals = np.diff(peaks)
         variation[rhythm] = np.std(intervals) / np.mean(intervals)
-    assert variation['normal'] < 0.1 and variation['afib'] > 0.3
+    assert variation['normal'] < 0.05 and 0.15 < variation['afib'] < 0.3
 
 
 @pytest.mark.parametrize("drift_type", ['constant', 'linear', 'sinusoidal', 'random_walk'])

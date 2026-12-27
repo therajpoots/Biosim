@@ -1,8 +1,8 @@
 """
-High-fidelity Electromyogram (EMG) simulator.
+Electromyogram (EMG) simulator.
 
-This module provides a comprehensive, physiologically accurate simulation of muscle
-electrical activity as recorded from surface or intramuscular electrodes (sEMG/iEMG).
+This module simulates the electrical activity of muscles as recorded from surface or
+intramuscular electrodes (sEMG/iEMG).
 
 Physiological Basis
 -------------------
@@ -79,13 +79,13 @@ from biosignal_simulator.core.math_utils import (
 # ──────────────────────────────────────────────────────────────────────────────
 
 class EMGType(str, Enum):
-    """EMG electrode type."""
+    """The recording types: surface or needle (intramuscular) EMG."""
     SURFACE = "surface"
     INTRAMUSCULAR = "intramuscular"
 
 
 class MUAPShape(str, Enum):
-    """MUAP morphology shape types."""
+    """The shapes of motor unit action potentials (MUAP)."""
     BIPHASIC = "biphasic"
     TRIPHASIC = "triphasic"
     POLYPHASIC = "polyphasic"
@@ -95,7 +95,7 @@ class MUAPShape(str, Enum):
 
 
 class EMGPathology(str, Enum):
-    """Supported EMG pathology types."""
+    """The supported muscle and nerve conditions."""
     NORMAL = "normal"
     NEUROPATHIC = "neuropathic"
     MYOPATHIC = "myopathic"
@@ -115,7 +115,7 @@ class EMGPathology(str, Enum):
 @dataclass
 class MUAPParameters:
     """
-    Parameters defining the MUAP morphology for a given pathology.
+    Firing rate, size, duration and shape of the motor units of a condition.
 
     Attributes
     ----------
@@ -310,8 +310,9 @@ def generate_muap_polyphasic(
     - Re-innervation in neuropathy (early stages)
     - Normal variation in some muscles
 
-    Modeled as a damped sinusoidal oscillation within a Gaussian envelope:
-        MUAP(t) = A * sin(n * π * t/σ) * exp(-0.5 * (t/σ)^2)
+    Modeled as an oscillation within a Gaussian envelope, with n half-waves in the
+    duration of 4σ:
+        MUAP(t) = A * cos(n * π/4 * t/σ) * exp(-0.5 * (t/σ)^2)    (sine for an even n)
 
     Parameters
     ----------
@@ -322,7 +323,8 @@ def generate_muap_polyphasic(
     duration_ms : float
         MUAP duration in milliseconds.
     n_phases : int
-        Approximate number of phases (determines oscillation frequency).
+        Number of phases within the duration. The next ones at both ends are below 10 %
+        of the peak amplitude.
 
     Returns
     -------
@@ -333,9 +335,9 @@ def generate_muap_polyphasic(
     if sigma <= 0.0:
         sigma = 1e-6
     tau = t_local / sigma
-    # Sinusoidal oscillation frequency scales with n_phases
-    omega = n_phases * 0.8
-    val = amplitude * np.sin(omega * np.pi * tau) * np.exp(-0.5 * tau ** 2)
+    # An odd number of phases is symmetric around the middle one
+    phase = 0.0 if n_phases % 2 else -0.5 * np.pi
+    val = amplitude * np.cos(0.25 * np.pi * n_phases * tau + phase) * np.exp(-0.5 * tau ** 2)
     peak = np.max(np.abs(val))
     if peak > 0:
         val = val * (amplitude / peak)
@@ -448,7 +450,7 @@ def generate_muap(
     rng: Optional[np.random.Generator] = None,
 ) -> np.ndarray:
     """
-    Dispatch to the correct MUAP shape generator.
+    Generate a MUAP of any shape by its name.
 
     Parameters
     ----------
@@ -503,7 +505,7 @@ def generate_muap(
 
 class MotorUnitSpikeTrainGenerator:
     """
-    Generator for individual motor unit spike trains (MUAPTs).
+    Generator for the spike train of a single motor unit.
 
     A motor unit fires asynchronously in response to neural drive. The inter-spike
     interval (ISI) follows a lognormal distribution with pathology-specific
@@ -682,7 +684,7 @@ def build_emg_envelope(
     rng: Optional[np.random.Generator] = None,
 ) -> np.ndarray:
     """
-    Build a voluntary contraction envelope for surface EMG.
+    Build a contraction profile for surface EMG.
 
     The envelope shapes the amplitude of the EMG signal over time,
     representing the voluntary activation pattern.
@@ -787,7 +789,7 @@ def get_emg_bandpass_params(
     fs: float,
 ) -> Tuple[float, float]:
     """
-    Compute pathology-adjusted EMG bandpass filter cutoff frequencies.
+    Return the frequency band of the surface EMG for a condition.
 
     Different pathologies shift the dominant spectral content of the EMG:
     - Neuropathic/ALS: lower spectral content (giant, slow MUAPs)
@@ -836,10 +838,10 @@ def get_emg_bandpass_params(
 
 class EMGGenerator(BaseSignal):
     """
-    High-fidelity EMG signal generator.
+    EMG generator: shaped noise for surface EMG, motor unit spike trains for needle EMG.
 
     Supports surface EMG (sEMG) and intramuscular EMG (iEMG) configurations
-    with a comprehensive suite of normal and pathological patterns.
+    with normal and pathological patterns.
 
     Parameters
     ----------
@@ -1571,7 +1573,7 @@ def make_ramp_emg(
     seed: Optional[int] = None,
 ) -> np.ndarray:
     """
-    Generate a ramp EMG with gradual contraction buildup.
+    Generate a surface EMG that rises and falls gradually.
 
     Parameters
     ----------
@@ -1611,7 +1613,7 @@ def batch_generate_emg_pathologies(
     seed: Optional[int] = None,
 ) -> Dict[str, np.ndarray]:
     """
-    Generate EMG signals for multiple pathologies.
+    Generate one EMG for every condition of a list.
 
     Parameters
     ----------

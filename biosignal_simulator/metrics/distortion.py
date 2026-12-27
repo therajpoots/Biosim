@@ -123,7 +123,7 @@ def compute_correlation(reference: np.ndarray, filtered: np.ndarray) -> float:
 
 def compute_ste(reference: np.ndarray, filtered: np.ndarray, fs: float, threshold_factor: float = 1.5) -> float:
     """
-    Compute Signal-to-Error ratio (STE) in high-amplitude windows (e.g. QRS complex).
+    Compute the signal-to-error ratio in dB in high-amplitude parts such as the QRS complex.
 
     If no sample exceeds the threshold, the PSNR of the whole signal is returned.
 
@@ -161,7 +161,7 @@ def compute_qrs_correlation(
     pan_tompkins_threshold: float = 0.2
 ) -> Dict[str, float]:
     """
-    Detect QRS peaks in clean ECG and compute average shape correlation of QRS complexes in filtered ECG.
+    Compute the correlation of the QRS complexes with those of the clean ECG.
     
     Parameters
     ----------
@@ -243,7 +243,7 @@ def _residual_percent(p_err: float, p_ref: float) -> float:
 
 def compute_prd(reference: np.ndarray, filtered: np.ndarray) -> float:
     """
-    Compute the Percent Residual Difference (PRD).
+    Compute the percent root-mean-square difference (PRD).
 
     Common metric for biomedical signal compression quality assessment.
 
@@ -268,7 +268,7 @@ def compute_prd(reference: np.ndarray, filtered: np.ndarray) -> float:
 
 def compute_prdn(reference: np.ndarray, filtered: np.ndarray) -> float:
     """
-    Compute the Normalized Percent Residual Difference (PRDN).
+    Compute the percent root-mean-square difference without the offset of the reference (PRDN).
 
     Relates the error to the variance of the reference, so an offset of the
     reference does not make the distortion look smaller.
@@ -298,7 +298,7 @@ def compute_prdn(reference: np.ndarray, filtered: np.ndarray) -> float:
 
 def compute_max_absolute_error(reference: np.ndarray, filtered: np.ndarray) -> float:
     """
-    Compute the Maximum Absolute Error (MAE) / Chebyshev distance.
+    Compute the largest absolute error.
     
     Parameters
     ----------
@@ -318,7 +318,7 @@ def compute_ssim_1d(
     c2: Optional[float] = None
 ) -> float:
     """
-    Compute 1D Structural Similarity Index (SSIM) over sliding windows.
+    Compute the structural similarity index (SSIM) over sliding windows.
 
     Compares local luminance (means), contrast (variances), and structural
     correlation, returning value in [-1, 1] (1 = perfect match).

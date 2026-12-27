@@ -1,5 +1,5 @@
 """
-Physiologically accurate Baseline Wander (BW) and low-frequency drift simulator.
+Baseline wander (BW) and low-frequency drift.
 
 This module provides the `BaselineWander` class, which simulates slow, low-frequency,
 non-stationary drifts that corrupt physiological recordings (such as ECG, PPG, EEG).
@@ -45,7 +45,7 @@ from biosignal_simulator.core.math_utils import filter_white_noise, normalize_to
 
 class BaselineWander(BaseNoiseModel):
     """
-    Physiological Baseline Wander Simulator.
+    Baseline wander from breathing, electrode drift and a slow trend.
     
     Synthesizes low-frequency drifts combining respiratory variations, stochastic walks,
     and polynomial trends. Supports multi-channel coupled or independent drifts.

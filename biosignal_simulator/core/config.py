@@ -70,7 +70,7 @@ def _require_finite(config: Any) -> None:
 @dataclass
 class ECGConfig:
     """
-    Configuration parameters for standard VCG projected ECG signals.
+    Settings of the ECG generator.
     
     Attributes
     ----------
@@ -178,7 +178,7 @@ class ECGConfig:
 @dataclass
 class EEGConfig:
     """
-    Configuration parameters for multi-channel brainwave simulations.
+    Settings of the EEG generator.
 
     Every brain state comes with its own spectral profile (band weights, 1/f share and
     amplitude, see `signals.eeg.BRAIN_STATE_PROFILES`). `band_powers`,
@@ -277,7 +277,7 @@ class EEGConfig:
 @dataclass
 class EMGConfig:
     """
-    Configuration parameters for simulated electromyographic activation.
+    Settings of the EMG generator.
     
     Attributes
     ----------
@@ -385,7 +385,7 @@ class EMGConfig:
 @dataclass
 class PPGConfig:
     """
-    Configuration parameters for optical photoplethysmography simulations.
+    Settings of the PPG generator.
     
     Attributes
     ----------
@@ -460,7 +460,7 @@ class PPGConfig:
 @dataclass
 class EDAConfig:
     """
-    Configuration parameters for Electrodermal Activity (Skin Conductance).
+    Settings of the EDA generator.
     
     Attributes
     ----------
@@ -520,7 +520,7 @@ class EDAConfig:
 @dataclass
 class RespConfig:
     """
-    Configuration parameters for breathing patterns.
+    Settings of the respiration generator.
     
     Attributes
     ----------
@@ -602,7 +602,7 @@ SIGNAL_CONFIG_CLASSES: Dict[str, type] = {
 @dataclass
 class GaussianNoiseConfig:
     """
-    White noise parameters.
+    Settings of white noise.
 
     Attributes
     ----------
@@ -626,7 +626,7 @@ class GaussianNoiseConfig:
 @dataclass
 class ColoredNoiseConfig:
     """
-    1/f^exponent spectral noise parameters.
+    Settings of noise with a 1/f^exponent spectrum.
 
     Attributes
     ----------
@@ -655,7 +655,7 @@ class ColoredNoiseConfig:
 @dataclass
 class BaselineWanderConfig:
     """
-    Baseline wander parameters.
+    Settings of baseline wander.
 
     Attributes
     ----------
@@ -716,7 +716,7 @@ class BaselineWanderConfig:
 @dataclass
 class PowerlineNoiseConfig:
     """
-    Mains interference parameters.
+    Settings of mains interference.
 
     Attributes
     ----------
@@ -763,7 +763,7 @@ class PowerlineNoiseConfig:
 @dataclass
 class MotionArtifactConfig:
     """
-    Motion artifact parameters.
+    Settings of motion artifacts.
 
     Attributes
     ----------
@@ -814,7 +814,7 @@ class MotionArtifactConfig:
 @dataclass
 class ElectrodeNoiseConfig:
     """
-    Electrode contact noise parameters. The model works in millivolts.
+    Settings of electrode noise. The model works in millivolts.
 
     Attributes
     ----------
@@ -857,7 +857,7 @@ class ElectrodeNoiseConfig:
 @dataclass
 class EMGArtifactConfig:
     """
-    Parameters of muscle activity picked up by another recording.
+    Settings of muscle activity picked up by another recording.
 
     Attributes
     ----------
@@ -892,7 +892,7 @@ class EMGArtifactConfig:
 @dataclass
 class ImpulseNoiseConfig:
     """
-    Impulsive spike noise parameters.
+    Settings of random spikes.
 
     Attributes
     ----------
@@ -930,7 +930,7 @@ class ImpulseNoiseConfig:
 @dataclass
 class QuantizationNoiseConfig:
     """
-    Analog-to-digital converter parameters.
+    Settings of an analog-to-digital converter.
 
     Attributes
     ----------
@@ -967,7 +967,7 @@ class QuantizationNoiseConfig:
 @dataclass
 class CrosstalkNoiseConfig:
     """
-    Configuration parameters for Physiological Crosstalk/leakage simulation.
+    Settings of the leakage from another biosignal.
     
     Attributes
     ----------
@@ -1006,7 +1006,7 @@ class CrosstalkNoiseConfig:
 @dataclass
 class SensorDetachmentConfig:
     """
-    Configuration parameters for sudden sensor detachment.
+    Settings of a sensor that falls off.
     
     Attributes
     ----------
@@ -1040,7 +1040,7 @@ class SensorDetachmentConfig:
 @dataclass
 class ElectrodeDisplacementConfig:
     """
-    Configuration parameters for loose contacts causing displacement jumps.
+    Settings of the jumps of a shifted electrode.
     
     Attributes
     ----------
@@ -1073,7 +1073,7 @@ class ElectrodeDisplacementConfig:
 @dataclass
 class LightLeakageConfig:
     """
-    PPG Ambient light leakage parameters.
+    Settings of ambient light in a PPG sensor.
     
     Attributes
     ----------
@@ -1109,7 +1109,7 @@ class LightLeakageConfig:
 @dataclass
 class PacketLossConfig:
     """
-    Simulated wireless transmission dropout parameters.
+    Settings of lost samples of a wireless link.
     
     Attributes
     ----------
@@ -1145,7 +1145,7 @@ class PacketLossConfig:
 
 def sweep_config(config: T, param_name: str, values: List[Any]) -> List[T]:
     """
-    Generate a list of configuration objects with a single parameter swept across values.
+    Copy a configuration for every value of one setting.
     
     Parameters
     ----------
@@ -1193,7 +1193,7 @@ def sweep_config(config: T, param_name: str, values: List[Any]) -> List[T]:
 
 
 class ClinicalPresets:
-    """Clinical configurations presets for standard biosignal simulations."""
+    """Ready-made settings for typical recordings."""
     
     @staticmethod
     def get_normal_ecg(fs: float = 500.0, duration_s: float = 10.0, heart_rate: float = 72.0) -> ECGConfig:
@@ -1471,7 +1471,7 @@ class ConfigSerializer:
 # =====================================================================
 
 class BenchmarkSuite:
-    """Executes systematic grid sweeps of signal and noise configurations."""
+    """Run all combinations of signal and noise settings through a filter and measure the result."""
 
     def __init__(
         self,

@@ -1,8 +1,8 @@
 """
-High-fidelity Electroencephalogram (EEG) simulator.
+Electroencephalogram (EEG) simulator.
 
-This module provides a comprehensive, physiologically accurate simulation of brain
-electrical activity as recorded from scalp electrodes (EEG). It implements:
+This module simulates the electrical activity of the brain as recorded from scalp
+electrodes (EEG). It implements:
 
 1. **Multi-band rhythm synthesis**: Delta, Theta, Alpha, Beta, Gamma, and 1/f background
    noise, each filtered using Butterworth bandpass filters and combined with spatial
@@ -49,6 +49,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy import signal as sp_signal
+from scipy.ndimage import uniform_filter1d
 
 from biosignal_simulator.core.base import BaseSignal
 from biosignal_simulator.core.config import EEGConfig
@@ -62,7 +63,7 @@ from biosignal_simulator.core.math_utils import (
 # ──────────────────────────────────────────────────────────────────────────────
 
 class EEGBand(str, Enum):
-    """Standard EEG frequency bands."""
+    """The EEG frequency bands."""
     DELTA = "delta"
     THETA = "theta"
     ALPHA = "alpha"
@@ -98,7 +99,7 @@ ELECTRODE_10_20 = [
 # ──────────────────────────────────────────────────────────────────────────────
 
 class EEGState(str, Enum):
-    """Enumeration of supported EEG brain states."""
+    """The supported brain states."""
     ACTIVE          = "active"
     RELAXED         = "relaxed"
     N1_SLEEP        = "n1_sleep"
@@ -189,7 +190,7 @@ def build_spatial_correlation_matrix(
     decay_rate: float = 0.25,
 ) -> np.ndarray:
     """
-    Construct a positive-definite spatial correlation matrix for EEG channels.
+    Build a correlation matrix whose values fall with the distance of the channels.
 
     Uses an exponential decay model: R[i, j] = base_corr * exp(-decay * |i-j|).
     This approximates the spatial smoothing effect of the skull and scalp.
@@ -241,7 +242,7 @@ def compute_cholesky_mixing(
     corr_matrix: Optional[np.ndarray], n_channels: int, base_corr: float = 0.6
 ) -> np.ndarray:
     """
-    Compute the Cholesky lower-triangular mixing matrix L such that L @ L^T = R.
+    Compute the Cholesky factor L of a correlation matrix R (L @ L^T = R) to correlate channels.
 
     Parameters
     ----------
@@ -287,7 +288,7 @@ def synthesize_band(
     high_gamma_cutoff: float = 120.0,
 ) -> np.ndarray:
     """
-    Synthesize filtered band noise for a single EEG frequency band.
+    Generate noise in one EEG frequency band.
 
     Parameters
     ----------
@@ -303,7 +304,8 @@ def synthesize_band(
     fs : float
         Sampling frequency in Hz.
     alpha_peak_hz : float
-        Alpha band center frequency (Hz). Default: 10.0.
+        Frequency of the spectral peak of the alpha rhythm (Hz), which is 2 Hz wide.
+        Default: 10.0.
     high_gamma_cutoff : float
         Upper cutoff for high gamma band (Hz). Default: 120.0.
 
@@ -336,11 +338,12 @@ def synthesize_band(
     elif band == "high_gamma":
         high = high_gamma_cutoff
     elif band == "alpha":
-        # Alpha band uses user-specified peak ± bandwidth
-        bw = 2.0  # Half-bandwidth in Hz
-        low = max(0.5, alpha_peak_hz - bw)
-        high = alpha_peak_hz + bw
-        order = 6
+        # A peak at the requested frequency: the geometric mean of the band edges. After the
+        # forward and backward pass it is 2 Hz wide at half of its power.
+        width = 2.5
+        low = np.hypot(alpha_peak_hz, 0.5 * width) - 0.5 * width
+        high = low + width
+        order = 2
 
     high = min(high, nyq * 0.95)
     if low >= high:
@@ -357,7 +360,7 @@ def compute_band_power_spectrum(
     overlap: float = 0.5,
 ) -> Dict[str, np.ndarray]:
     """
-    Estimate power spectral density for each EEG band using Welch's method.
+    Estimate the spectrum and the power of every EEG band with Welch's method.
 
     Parameters
     ----------
@@ -373,10 +376,11 @@ def compute_band_power_spectrum(
     Returns
     -------
     Dict[str, np.ndarray]
-        Dictionary mapping band name to average power per channel:
+        Dictionary with the mean of all channels, for a signal in µV:
         - 'freqs': np.ndarray — frequency array (Hz)
-        - 'psd': np.ndarray — power spectral density (V²/Hz)
-        - 'delta', 'theta', 'alpha', 'beta', 'gamma': float — band power values
+        - 'psd': np.ndarray — power spectral density (µV²/Hz)
+        - 'infraslow', 'delta', 'theta', 'alpha', 'beta', 'gamma', 'high_gamma': float —
+          band power values (µV²)
     """
     if eeg.ndim == 1:
         eeg = eeg[np.newaxis, :]
@@ -413,7 +417,7 @@ def compute_band_power_spectrum(
 
 def measure_alpha_peak(eeg: np.ndarray, fs: float) -> float:
     """
-    Detect the dominant alpha peak frequency from the EEG PSD.
+    Measure the frequency of the alpha peak.
 
     Parameters
     ----------
@@ -432,14 +436,15 @@ def measure_alpha_peak(eeg: np.ndarray, fs: float) -> float:
     psd = band_data["psd"]
 
     alpha_mask = (freqs >= 7.5) & (freqs <= 13.5)
-    if not np.any(alpha_mask):
+    if not np.any(psd[alpha_mask] > 0.0):
         return 10.0
 
-    alpha_psd = psd[alpha_mask]
-    alpha_freqs = freqs[alpha_mask]
-
-    peak_idx = np.argmax(alpha_psd)
-    return float(alpha_freqs[peak_idx])
+    # The estimated spectrum fluctuates from bin to bin: smooth it over 1.5 Hz to find the
+    # peak, whose centre of gravity is then taken from the spectrum itself
+    smooth = uniform_filter1d(psd, max(1, int(round(1.5 / (freqs[1] - freqs[0])))))
+    summit = freqs[alpha_mask][np.argmax(smooth[alpha_mask])]
+    near = np.abs(freqs - summit) <= 1.0
+    return float(np.sum(freqs[near] * psd[near]) / np.sum(psd[near]))
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -448,7 +453,7 @@ def measure_alpha_peak(eeg: np.ndarray, fs: float) -> float:
 
 class SleepTransientGenerator:
     """
-    Generator for EEG sleep transients: spindles, K-complexes, and vertex waves.
+    Generator for single sleep patterns: spindles, K-complexes, vertex, POSTS and sawtooth waves.
 
     This class encapsulates the generation of NREM sleep-specific EEG transients
     that are superimposed on the background rhythm.
@@ -677,10 +682,10 @@ class SleepTransientGenerator:
 
 class SeizurePatternGenerator:
     """
-    Generator for EEG epileptic seizure patterns.
+    Generator for seizure patterns and interictal spikes.
 
     Implements tonic-clonic, absence, focal onset, and interictal
-    epileptiform discharge (IED) patterns with realistic morphology.
+    epileptiform discharge (IED) patterns.
 
     Parameters
     ----------
@@ -1025,7 +1030,7 @@ class SeizurePatternGenerator:
 
 class ERPGenerator:
     """
-    Generator for Event-Related Potentials (ERPs) in EEG.
+    Generator for event-related potentials (ERP).
 
     ERPs are time-locked neural responses to sensory, cognitive, or motor events.
     This class generates standard ERP components including P300, N400, N200,
@@ -1210,7 +1215,7 @@ def generate_burst_suppression(
     suppression_amplitude_scale: float = 0.05,
 ) -> np.ndarray:
     """
-    Synthesize burst-suppression EEG pattern.
+    Turn an EEG into a burst-suppression pattern.
 
     Burst-suppression is a pathological EEG pattern seen during deep anesthesia,
     severe anoxic brain injury, and certain metabolic encephalopathies.
@@ -1276,9 +1281,9 @@ def generate_burst_suppression(
 
 class EEGGenerator(BaseSignal):
     """
-    High-fidelity multi-channel EEG simulator.
+    EEG generator: rhythms on a 1/f background in any number of correlated channels.
 
-    Generates realistic EEG across brain states, sleep stages, seizure types,
+    Generates EEG for brain states, sleep stages, seizure types,
     and event-related potentials. Supports multi-channel spatial correlation
     modeling via Cholesky decomposition.
 
@@ -2187,7 +2192,7 @@ def batch_generate_eeg_states(
     seed: Optional[int] = None,
 ) -> Dict[str, np.ndarray]:
     """
-    Generate EEG signals for multiple brain states.
+    Generate one EEG for every brain state of a list.
 
     Parameters
     ----------
@@ -2236,7 +2241,7 @@ def compute_sleep_staging_features(
     epoch_s: float = 30.0,
 ) -> List[Dict[str, float]]:
     """
-    Extract standard sleep staging features from EEG in 30-second epochs.
+    Compute the band powers, their ratios and the edge frequency of every 30 s epoch.
 
     Computes band power ratios commonly used by automated sleep staging
     algorithms (e.g., for AASM epoch-based staging).

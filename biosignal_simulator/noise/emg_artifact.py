@@ -44,7 +44,7 @@ from biosignal_simulator.core.math_utils import filter_white_noise, normalize_to
 
 class EMGArtifact(BaseNoiseModel):
     """
-    EMG Muscle Contamination Artifact Simulator.
+    Muscle activity that disturbs another recording.
     
     Synthesizes wideband muscle pollution using Poisson-distributed phasic bursts,
     continuous tonic baseline muscle tension, and dynamic muscle fatigue spectral compression.

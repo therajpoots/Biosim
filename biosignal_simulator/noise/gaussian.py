@@ -1,5 +1,5 @@
 """
-Comprehensive, high-fidelity Gaussian and general white noise generator for physiological signals.
+White noise with a Gaussian or another distribution.
 
 This module provides the `GaussianNoise` class, which extends the `BaseNoiseModel`
 to simulate various white noise distributions. While referred to as "Gaussian Noise" due
@@ -48,7 +48,7 @@ from biosignal_simulator.core.config import GaussianNoiseConfig
 
 class GaussianNoise(BaseNoiseModel):
     """
-    Advanced White Noise Generator supporting multiple statistical distributions.
+    White noise with five distributions and optional envelopes.
     
     Generates uncorrelated or spatially correlated white noise with stationary or
     time-varying amplitude envelopes.
@@ -84,7 +84,8 @@ class GaussianNoise(BaseNoiseModel):
             Parameters matching the envelope type:
               - 'sinusoidal': {'freq_hz': frequency (float), 'depth': modulation_depth (float)}
               - 'exponential': {'decay_rate': decay_rate (float)}
-              - 'random_walk': {'step_std': step_std (float)}
+              - 'random_walk': {'step_std': standard deviation of the steps from sample to
+                sample (float)}; after n samples the envelope varies by step_std * sqrt(n)
         spatial_correlation : Optional[np.ndarray]
             Covariance or correlation matrix of shape (n_channels, n_channels) for generating
             multi-channel correlated white noise.

@@ -39,7 +39,7 @@ from biosignal_simulator.core.base import BaseNoiseModel
 
 class ArtifactInjector:
     """
-    Physiological Event and Artifact Injection Controller.
+    Inserts artifacts at chosen times and channels.
     
     Manages scheduling, spatial projection, raised-cosine fading windowing,
     and overlapping additions of physiological noise events.

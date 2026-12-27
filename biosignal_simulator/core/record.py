@@ -70,7 +70,7 @@ def to_serializable(value: Any) -> Any:
 @dataclass
 class SignalRecordMetadata:
     """
-    Metadata information for a physiological simulation record.
+    Metadata of a record.
     
     Attributes
     ----------
@@ -122,7 +122,7 @@ class SignalRecordMetadata:
 @dataclass
 class SignalRecord:
     """
-    Container representing a digitized physiological signal record.
+    A signal with its clean version, noise components, settings and quality metrics.
     
     Holds the original clean reference signal, the synthesized noisy output,
     individual noise component realizations, simulation configurations, 
@@ -545,20 +545,22 @@ class SignalRecord:
                 ax0.plot(self.t, self.noisy[ch], label=f"Ch {ch} Noisy", alpha=0.6, linewidth=1.0)
                 
         ax0.set_title(f"BioSignal Simulation: {self.signal_type.upper()} Clean vs Noisy (Actual SNR: {f'{self.snr_db:.2f} dB' if self.snr_db is not None else 'N/A'})")
-        ax0.set_ylabel("Amplitude")
+        ax0.set_ylabel(f"Amplitude ({self.unit})")
         ax0.legend(loc="upper right")
         ax0.grid(True, linestyle="--", alpha=0.5)
         
         # Plot individual noise components if present on the second panel
         if self.noise_components and len(axes) > 1:
             ax1 = axes[1]
-            for name, noise in self.noise_components.items():
+            # The strongest component first, so that it does not hide the others
+            components = sorted(self.noise_components.items(), key=lambda item: -np.nanstd(item[1]))
+            for name, noise in components:
                 if self._n_channels == 1:
                     ax1.plot(self.t, noise, label=name, alpha=0.8, linewidth=1.0)
                 else:
                     ax1.plot(self.t, noise[0], label=f"{name} (Ch 0)", alpha=0.8, linewidth=1.0)
             ax1.set_title("Realized Noise Components")
-            ax1.set_ylabel("Amplitude")
+            ax1.set_ylabel(f"Amplitude ({self.unit})")
             ax1.set_xlabel("Time (seconds)")
             ax1.legend(loc="upper right")
             ax1.grid(True, linestyle="--", alpha=0.5)

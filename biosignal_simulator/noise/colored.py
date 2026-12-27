@@ -1,5 +1,5 @@
 """
-High-fidelity Colored Noise generators for physiological and environmental simulations.
+Colored noise: white, pink, red, blue, violet or any other power law.
 
 This module implements models to generate colored noise sequences where the power
 spectral density (PSD) follows a power-law relationship:
@@ -57,7 +57,7 @@ from biosignal_simulator.core.math_utils import normalize_to_rms, spectral_shape
 
 class ColoredNoise(BaseNoiseModel):
     """
-    Advanced Colored Noise Generator supporting multiple colors and generation methods.
+    Noise with a 1/f^exponent spectrum.
     
     Generates 1/f^alpha noise using FFT spectral shaping, Voss-McCartney octave cascades,
     or rational IIR filters, with optional multi-channel spatial correlation.
@@ -278,7 +278,7 @@ def _named_color_config(
 
 class PinkNoise(ColoredNoise):
     """
-    Pink Noise (1/f) Generator.
+    Pink noise: the power falls with 1/f.
     
     Power decreases by 3 dB per octave. Very common in biological and brain systems.
     """
@@ -296,7 +296,7 @@ class PinkNoise(ColoredNoise):
 
 class BrownNoise(ColoredNoise):
     """
-    Brownian Noise (1/f^2) Generator (Red Noise).
+    Brown noise: the power falls with 1/f^2.
     
     Power decreases by 6 dB per octave. Models physical diffusion and baseline drift.
     """
@@ -314,7 +314,7 @@ class BrownNoise(ColoredNoise):
 
 class BlueNoise(ColoredNoise):
     """
-    Blue Noise (f) Generator.
+    Blue noise: the power rises with f.
     
     Power increases by 3 dB per octave. Models high-frequency quantization error/dither.
     """
@@ -332,7 +332,7 @@ class BlueNoise(ColoredNoise):
 
 class VioletNoise(ColoredNoise):
     """
-    Violet Noise (f^2) Generator.
+    Violet noise: the power rises with f^2.
     
     Power increases by 6 dB per octave. Models high-frequency sensor thermal dynamics.
     """

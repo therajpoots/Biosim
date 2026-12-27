@@ -37,7 +37,7 @@ def compute_psd(
     **kwargs
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Calculate the Power Spectral Density (PSD) using Welch's method or Periodogram.
+    Compute the power spectral density (PSD) with Welch's method or a periodogram.
     
     Parameters
     ----------
@@ -130,7 +130,7 @@ def compute_bandpower_ratio(
 
 def compute_spectral_flatness(signal_arr: np.ndarray, fs: float) -> float:
     """
-    Compute the spectral flatness of the signal (Wiener entropy).
+    Compute the spectral flatness (Wiener entropy) between 0 and 1.
     
     Ratio of geometric mean to arithmetic mean of the power spectrum.
     Ranges from 0 (tonal/pure tone) to 1 (white noise/flat spectrum).
@@ -205,7 +205,7 @@ def compute_thd(
 
 def compute_spectral_entropy(signal_arr: np.ndarray, fs: float) -> float:
     """
-    Compute the normalized Shannon Spectral Entropy.
+    Compute the spectral entropy between 0 (one frequency) and 1 (white noise).
     
     Measures the uncertainty/complexity of the frequency distribution.
     Ranges from 0 (single frequency component) to 1 (pure white noise).

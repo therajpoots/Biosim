@@ -414,7 +414,7 @@ def _parse_channel_label(label: str) -> Tuple[str, str, Optional[int]]:
 
 class BiosignalExporter:
     """
-    Signal exporter supporting clinical binary and structured text formats.
+    Writes records in seven file formats.
     """
 
     @staticmethod
@@ -820,7 +820,7 @@ class BiosignalExporter:
 
 class BiosignalImporter:
     """
-    Signal importer to load SignalRecord objects back from saved formats.
+    Reads records from seven file formats.
 
     EDF, WFDB and CSV files from other sources are accepted as well. Their channels are
     used as both the clean and the noisy signal.

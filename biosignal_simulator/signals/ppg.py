@@ -1,8 +1,8 @@
 """
-High-fidelity Photoplethysmogram (PPG) simulator.
+Photoplethysmogram (PPG) simulator.
 
-This module provides a physiologically accurate simulation of the photoplethysmogram
-(PPG) waveform, as recorded by optical sensors placed on the skin surface.
+This module simulates the photoplethysmogram (PPG) as recorded by optical sensors on the
+skin.
 
 Physiological Basis
 -------------------
@@ -60,6 +60,7 @@ from scipy import signal as sp_signal
 from biosignal_simulator.core.base import BaseSignal
 from biosignal_simulator.core.config import PPGConfig
 from biosignal_simulator.core.math_utils import normalize_to_rms, zero_phase_sosfilt
+from biosignal_simulator.signals.ecg import AFIB_RR_VARIATION
 from biosignal_simulator.utils.validation import validate_config
 
 
@@ -208,7 +209,7 @@ def compute_beat_ppg_waveform(
     """
     Compute the PPG waveform for a single cardiac beat.
 
-    Uses a physiologically realistic dual-component additive model summing
+    Uses an additive model with two components that sums
     an asymmetric systolic peak and an asymmetric diastolic reflection peak. 
     It guarantees continuity by subtracting a linear boundary offset alignment.
 
@@ -313,7 +314,7 @@ def compute_apg(ppg: np.ndarray, fs: float) -> np.ndarray:
 
 def compute_ppg_features(ppg: np.ndarray, fs: float) -> Dict[str, float]:
     """
-    Extract standard PPG waveform features.
+    Compute the pulse rate and the amplitudes of a PPG.
 
     Computes time-domain and spectral features from the PPG signal that
     are used in clinical analysis and wearable health monitoring.
@@ -395,9 +396,9 @@ def compute_ppg_features(ppg: np.ndarray, fs: float) -> Dict[str, float]:
 
 class PPGGenerator(BaseSignal):
     """
-    High-fidelity Photoplethysmogram (PPG) generator.
+    PPG generator: a systolic and a reflected wave per beat, modulated by breathing.
 
-    Generates physiologically realistic PPG waveforms with:
+    Generates PPG waveforms with:
     - Beat-by-beat synthesis using split-Gaussian templates
     - Heart rate variability (HRV) using lognormal RR intervals
     - Respiratory amplitude modulation and baseline drift
@@ -483,10 +484,10 @@ class PPGGenerator(BaseSignal):
         """Draw beat-to-beat intervals in seconds for the configured rhythm."""
         rr_mean = 60.0 / self.config.heart_rate
         if str(self.config.rhythm).lower().strip() == 'afib':
-            # AFib: gamma-distributed RR intervals (highly irregular)
-            k_shape = 2.0
-            rr_intervals = self.rng.gamma(shape=k_shape, scale=rr_mean / k_shape, size=size)
-            return np.clip(rr_intervals, min(0.3, 0.6 * rr_mean), max(2.5, 2.0 * rr_mean))
+            # AFib: gamma-distributed RR intervals like those of the ECG
+            shape = 1.0 / AFIB_RR_VARIATION ** 2
+            rr_intervals = self.rng.gamma(shape=shape, scale=rr_mean / shape, size=size)
+            return np.maximum(rr_intervals, min(0.3, 0.6 * rr_mean))
 
         # Normal HRV: lognormal RR with a coefficient of variation of 4 %
         hrv_cv = 0.04
@@ -692,7 +693,7 @@ def make_ppg_bradycardia(
 
 def extract_respiratory_rate_from_ppg(ppg: np.ndarray, fs: float) -> float:
     """
-    Estimate respiratory rate from PPG amplitude modulation.
+    Estimate the breathing rate from the amplitude modulation of a PPG.
 
     The respiratory rate is estimated from the frequency of amplitude
     envelope fluctuations in the PPG signal.

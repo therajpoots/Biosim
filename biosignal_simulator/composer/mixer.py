@@ -1,5 +1,5 @@
 """
-High-Fidelity Physiological and Additive Noise Composition Engine.
+Mixing of signals, noise and artifacts at a chosen SNR.
 
 This module provides the `SignalMixer` class, which orchestrates the final stage of the
 simulation pipeline: mixing clean physiological signals (single or multi-channel) with
@@ -47,7 +47,7 @@ NoiseEntry = Union[BaseNoiseModel, Tuple[BaseNoiseModel, float]]
 
 class SignalMixer:
     """
-    Physiological Signal and Noise Composition Orchestrator.
+    Adds noise to a signal at a target SNR and returns a record with all parts.
 
     Manages composition of clean single-source or multi-source composite signals,
     scales and modulates additive noises (stationary or scheduled), injects transient

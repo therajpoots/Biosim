@@ -29,7 +29,7 @@ from biosignal_simulator.composer.scheduler import BaseSchedule
 
 class SNRController:
     """
-    Stationary Signal-to-Noise Ratio (SNR) Controller.
+    Scales a noise model to a constant SNR.
     
     Generates and scales a single noise model to achieve a target SNR (in dB)
     relative to a reference physiological signal. Supports 1-D and 2-D signals.
@@ -94,7 +94,7 @@ class SNRController:
 
 class CompositeSNRController:
     """
-    Composite SNR Controller managing multiple noise components.
+    Scales several noise models to an SNR each and adds them.
     
     Independently scales and sums multiple noise generators, each at a separate target SNR level,
     relative to a reference physiological signal.
@@ -210,7 +210,7 @@ def dynamic_snr_gain(
 
 class DynamicSNRController:
     """
-    Dynamic Signal-to-Noise Ratio (SNR) Controller.
+    Scales a noise model to an SNR that changes over time.
     
     Varies noise scaling over time based on an SNR Schedule, tracking local signal power fluctuations
     to maintain a time-varying target SNR.

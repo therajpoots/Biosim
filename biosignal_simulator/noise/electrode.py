@@ -42,7 +42,7 @@ from biosignal_simulator.core.config import ElectrodeNoiseConfig
 
 class ElectrodeNoise(BaseNoiseModel):
     """
-    Biopotential Electrode and Contact Noise Simulator.
+    Electrode noise: popcorn noise, thermal noise and the settling electrode potential.
     
     Models random telegraph popcorn noise, frequency-dependent RC skin-electrode contact
     Johnson thermal noise, half-cell polarization settling curves, and multi-channel instances.

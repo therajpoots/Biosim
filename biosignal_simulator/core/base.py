@@ -2,7 +2,7 @@
 Base abstractions, decorators, registry patterns, and core exceptions for physiological simulations.
 
 This module provides the core framework of the BioSignal Simulator library:
-1. A comprehensive, hierarchical exception tree for signal processing, modeling, and serialization.
+1. A hierarchy of exceptions for signal processing, modeling, and serialization.
 2. The SignalRegistry metaclass for automatic registration and lookup of signal generators.
 3. Base classes for signals (BaseSignal) and noise sources (BaseNoiseModel) with type enforcement.
 4. Parameter validation decorators to verify inputs against physiological boundaries.
@@ -26,7 +26,7 @@ from enum import Enum
 # =====================================================================
 
 class BiosignalError(Exception):
-    """Base exception class for all errors in the biosignal simulator library."""
+    """Base class of all errors of this library."""
     pass
 
 
@@ -78,7 +78,7 @@ class RegistryError(BiosignalError):
 
 class SignalRegistry(ABCMeta):
     """
-    Metaclass that automatically registers all subclasses of BaseSignal.
+    Metaclass that registers every subclass of BaseSignal under its name.
     
     Enables dynamic lookup of signal generators by their string identifier,
     facilitating dynamic configuration-driven factory patterns (e.g. from JSON/YAML).
@@ -139,7 +139,7 @@ F = TypeVar('F', bound=Callable[..., Any])
 
 def validate_params(func: F) -> F:
     """
-    Decorator for generator methods that enforces physiological parameters validation.
+    Decorator that checks the parameters of a generator before its method runs.
     
     Before executing the wrapped method (typically `generate`), this decorator
     calls the instance's `validate_parameters()` method. If validation fails,
@@ -160,7 +160,7 @@ def validate_params(func: F) -> F:
 # =====================================================================
 
 class InterpolationMethod(Enum):
-    """Supported interpolation methods for signal resampling."""
+    """The methods of `BaseSignal.resample()`."""
     LINEAR = "linear"
     CUBIC = "cubic"
     SPLINE = "spline"
@@ -169,7 +169,7 @@ class InterpolationMethod(Enum):
 
 
 class BaselineRemovalMethod(Enum):
-    """Supported baseline wander removal algorithms."""
+    """The methods of `BaseSignal.remove_baseline()`."""
     MEAN = "mean"
     LINEAR = "linear"
     CUBIC_SPLINE = "cubic_spline"
@@ -184,7 +184,7 @@ class BaselineRemovalMethod(Enum):
 @dataclass
 class SignalConfig:
     """
-    Base configuration class for all biosignal generators.
+    Base class for the settings of a signal generator.
     
     Attributes
     ----------
@@ -203,7 +203,7 @@ class SignalConfig:
 @dataclass
 class NoiseConfig:
     """
-    Base configuration class for all noise models.
+    Base class for the settings of a noise model.
     
     Attributes
     ----------
@@ -233,7 +233,7 @@ def _remember_realisation(generate: Callable[..., np.ndarray]) -> Callable[..., 
 
 class BaseSignal(ABC, metaclass=SignalRegistry):
     """
-    Abstract base class for all physiological signal generators.
+    Base class of all signal generators.
     
     This class manages time vectors, sampling rates, caching of generated
     arrays, basic normalization, and DSP helpers such as baseline removal.
@@ -471,7 +471,7 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
         
     def _lanczos_interpolation(self, t_orig: np.ndarray, x: np.ndarray, t_new: np.ndarray, a: int = 3) -> np.ndarray:
         """
-        Lanczos windowed sinc interpolation for high-fidelity resampling.
+        Resample by interpolation with a Lanczos windowed sinc.
 
         Ratios of small integers use a polyphase filter, which also limits the band when the
         rate is reduced. Other ratios are evaluated with the kernel
@@ -774,9 +774,11 @@ class BaseSignal(ABC, metaclass=SignalRegistry):
         else:
             ax.plot(self.t, signal, color="#008080", linewidth=1.5)
             
-        ax.set_title(f"Simulated {self.__class__.__name__.replace('Generator', '')} Signal")
+        from biosignal_simulator.core.record import SIGNAL_UNITS
+        signal_type = self.__class__.__name__.replace('Generator', '')
+        ax.set_title(f"Simulated {signal_type} Signal")
         ax.set_xlabel("Time (seconds)")
-        ax.set_ylabel("Amplitude")
+        ax.set_ylabel(f"Amplitude ({SIGNAL_UNITS.get(signal_type.lower(), 'a.u.')})")
         ax.grid(True, linestyle="--", alpha=0.5)
         plt.tight_layout()
         
@@ -831,7 +833,7 @@ def snr_gain(noise: np.ndarray, signal: np.ndarray, snr_db: float) -> float:
 
 class BaseNoiseModel(ABC):
     """
-    Abstract base class for all physiological and environmental noise sources.
+    Base class of all noise models.
     
     Subclasses must implement:
         - `generate(n_samples, fs)`: Synthesizes raw noise values of requested size.
