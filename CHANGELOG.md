@@ -2,6 +2,37 @@
 
 All notable changes to `biosignal-simulator`. Version numbers follow [Semantic Versioning](https://semver.org/); before 1.0, a new minor version may change the generated signals.
 
+## 0.3.0 – 2026-12-27
+
+The README is now a tutorial with code, output and plots for every public function. Writing it brought further defects to light, which are fixed here.
+
+**The same seed gives different signals than version 0.2.0** for the ECG rhythms `afib`, `lbbb` and `wpw`, PPG with `rhythm='afib'`, EEG, needle EMG of the conditions `myopathic` and `als`, and the breathing pattern `apnea`. Surface EMG with `fatigue` and `CrosstalkNoise` differ slightly. All other signals and noise models are unchanged.
+
+### Changed
+
+- Atrial fibrillation: the RR intervals have a coefficient of variation of 0.24, as measured in recordings (Tateno and Glass 2001). It was 0.65, and a fifth of the intervals was exactly 0.3 s, so that the pulse rate of a PPG at 75 BPM was measured as 61 BPM.
+- Left bundle branch block: broad notched R-wave without Q and S in the lateral leads and an opposite T-wave, instead of a normal complex followed by a separate spike. WPW: the delta wave slurs the upstroke of the R-wave instead of preceding it.
+- EEG: the alpha rhythm is a peak at `alpha_peak_hz`, 2 Hz wide at half of its power, instead of a flat band 4 Hz wide.
+- `generate_muap_polyphasic()` produces the number of phases that is requested; 5 phases came out as 18. This makes the needle EMG of myopathy and ALS plausible.
+- Breathing pattern `apnea`: 15% of the cycles are pauses of 10–30 s and at least one breath follows every pause. Pauses merged before, up to 152 s, and filled 72% of the record.
+- `compute_snr_adaptive()` uses windows of 0.1 s and measures the noise around a straight line. For white noise on ECG, PPG, breathing and EMG bursts it is within 2 dB of the true SNR between 0 and 30 dB; it returned −3 to −14 dB before, whatever the true value was. The manual lists the signals and noise types for which it is not suitable.
+
+### Added
+
+- `vcg_loop_area()` accepts `'horizontal'` as another name for `'transverse'`.
+- `docs/update_readme.py` runs all examples of the README and updates their outputs, their plots and the function index.
+- 2,123 tests; new ones run every chapter of the README and check that it shows every public function.
+
+### Fixed
+
+- Filters had transients at the end of records that stop within a T-wave or QRS complex: a band-pass from 0.5 to 40 Hz changed such ECGs by up to 0.5 mV (error 5–10 dB below the signal, now at least 25 dB). The record is now continued with its mirror image and its trend, long enough for the filter to settle.
+- `butter_notch()` left a third of the interference in the first and last 0.3 s. It now continues the mains wave in phase and removes it up to the edges.
+- Skin conductance responses: slow waves of the tonic level and noise were counted as responses, 746 detections for 333 responses at rest, and 2,121 for 285 with 0.01 µS of noise. It is now 329 and 276.
+- `measure_alpha_peak()` returned the highest single bin of the spectrum, which scattered by 0.8 Hz; it now finds the centre of the peak (0.1 Hz).
+- Respiration features: small ripples were counted as breaths, so the variation of the depth came out as 10¹² and the mean depth too small for all patterns except normal breathing.
+- Plots show the unit of the signal, and the weaker noise component is drawn on top of the stronger one. The table of a sweep over the SNR shows 0 dB as 0 instead of 1.9e-15.
+- Documentation: levels of a `NoiseScheduler` are RMS values that replace the amplitude of the model; `step_std` of the random walk is the step per sample.
+
 ## 0.2.0 – 2026-12-26
 
 Every module was reviewed and compared with its documentation, with reference implementations (SciPy, WFDB, MNE) and with the theory. The defects found are fixed and covered by regression tests.
