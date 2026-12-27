@@ -218,9 +218,9 @@ def _signature(item):
     if dataclasses.is_dataclass(item):
         for field in dataclasses.fields(item):
             if field.default_factory is not dataclasses.MISSING:
-                # A new value for every object, such as a time stamp, is shown as "..."
-                values = [field.default_factory(), field.default_factory()]
-                factories[field.name] = values[0] if repr(values[0]) == repr(values[1]) else ...
+                # A text is made for every object, such as a time stamp, and is shown as "..."
+                value = field.default_factory()
+                factories[field.name] = ... if isinstance(value, str) else value
     parts = []
     for parameter in parameters:
         prefix = {parameter.VAR_POSITIONAL: "*", parameter.VAR_KEYWORD: "**"}.get(parameter.kind, "")
