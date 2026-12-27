@@ -15,9 +15,6 @@ jobs:
   tests:
     name: Tests
     uses: ./.github/workflows/ci.yml
-    with:
-      # macOS is tested on every push; waiting for its runners must not hold up a release
-      systems: '["ubuntu-latest", "windows-latest"]'
 
   build-n-publish:
     name: Build and publish Python distribution to PyPI
